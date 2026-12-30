@@ -8,4 +8,4 @@ description: 主动启动生信多 Agent 守护闭环（先创建 bio-architect 
 4. 若为长任务，架构师应先合理拆成 `N` 份（`01_<stage>`、`02_<stage>`…），逐份走完「写脚本 → 实际环境极小数据 `smoke_test` → 审核 → 运行 → 归档」；上一份验收 `PASS` 后再把产出摘要回传给同一架构师签发下一份，禁止提前批量写全链脚本。
 5. **严禁主对话绕过闭环亲自改码或提交**：无论遇到熔断（`ESCALATED_STATIC_REVIEW` / `EXEC_FAILED` / `AUDIT_RETRY` / `CIRCUIT_BROKEN`）还是发现作业跑慢要优化，都必须回到「架构师判断 → `daemon_runner.py resume --skip-architect`（工程师改码 → 实际环境极小数据 `smoke_test` → 异构审码 → 哈希锁 → 提交监控）」；并行阵列走 `--lrw-route array` 或 `watch-array`，禁止主对话手改 `scripts/*`、直接 `workspace_submit` 或用 5～8 分钟短定时器轮询。
 6. 每个子代理沟通/交接时都向主界面发送 1～3 行 `[摘要]` 或 `[异常]`；主界面免短时轮询，**对正常 `[摘要]` 无需处理**，仅在 `[异常]` 时介入。纯后台脚本/HPC 任务期间最多设一次 1 小时（`3600s`）后的摘要检查（绑定提前完成取消条件），之后仅被动等待回执。
-7. 结果产出后可通过 `viz <任务目录> -f "..."` 或 `learn-viz` 唤醒美工 Agent；审美偏好由脚本自动写入 `.agent/skills/lrw-bio-orchestrator/visual-memory/`。
+7. 结果产出后可通过 `viz <任务目录> -f "..."` 或 `learn-viz` 唤醒美工 Agent；审美偏好由脚本自动写入本插件目录下的 `skills/lrw-bio-orchestrator/visual-memory/`。
