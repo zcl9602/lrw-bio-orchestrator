@@ -14,7 +14,8 @@
   - `bio-code-reviewer`（`Neon Medium/High`）：跨底座异构审码，检查坐标/吞错/并行/流程冗余优化与 `smoke_test` 证据。
   - `bio-result-auditor`（`Neon High`）：物理完整性探针 + 生物学合理性单轮终审与归档摘要。
   - `bio-visual-designer`（`Helium xhigh`）：多方案 CNS 顶刊风格出图与本地可演进审美手册（`visual-memory/`）。
-- **零 Token 守护编排器（`skills/lrw-bio-orchestrator/scripts/daemon_runner.py`）**：
+- **零 Token 守护编排器（`skills/lrw-bio-orchestrator/scripts/daemon_runner.py` + `daemon_lib/`）**：
+  - 已按职责拆分为多个 `<= 1000` 行的独立模块（`core`、`mcp_bridge`、`state`、`env_probe`、`gates`、`smoke_remote`、`agy_client`、`backends`、`viz`、`workflow_helpers`、`workflow`、`commands`），对外保持 `daemon_runner.py` 单一 CLI 入口不变。
   - 串联写码 → 实际环境 `smoke_test` → 硬规则预检 → 异构审码 → SHA256 上锁 → 提交监控 → 探针终审 → 可选出图。
   - 支持 `local` / `lrw` 双后端、会话复用增量续聊（失败自动回退新会话）、`stream-json` 终端实时输出、Slurm/PBS 作业阵列原生提交（`--lrw-route array`）与附着监控（`watch-array`）。
 - **`lrworkspace`（Git submodule + MCP 配置）**：

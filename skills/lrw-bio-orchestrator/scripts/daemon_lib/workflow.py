@@ -1,0 +1,685 @@
+"""主状态机闭环（execute_workflow）。"""
+
+from __future__ import annotations
+
+import sys
+
+from .agy_client import pack_files_for_single_turn_review, read_first_status_line, run_agy_agent
+from .backends import launch_local_job, launch_lrw_array_job, launch_lrw_job
+from .core import (
+    AGY_EXHIGH_FLAG,
+    DEFAULT_POLL_LOCAL_SEC,
+    DEFAULT_POLL_LRW_SEC,
+    MODEL_ARCHITECT,
+    MODEL_CARBON_RESCUE,
+    _is_helium_model,
+    discover_lrw_mcp_binary,
+    now_iso,
+    read_text_utf8,
+    resolve_dir_default,
+    resolve_role_prompt_file,
+    write_text_utf8_lf,
+)
+from .env_probe import (
+    auto_probe_local_environment,
+    auto_probe_lrw_environment,
+    build_architect_env_index,
+    harvest_engineer_env_updates,
+    parse_need_env_probe,
+    server_doc_needs_bootstrap,
+)
+from .gates import check_engineer_smoke_test, zero_token_pre_gate, zero_token_smoke_script_gate
+from .mcp_bridge import LrwMcpBridge
+from .smoke_remote import run_remote_smoke_test
+from .state import (
+    build_effective_target,
+    calc_scripts_sha256,
+    list_clean_script_files,
+    load_watch_state,
+    parse_spec_header,
+    resolve_server_doc_path,
+    save_watch_state,
+)
+from .viz import run_visual_designer_workflow
+from .workflow_helpers import harvest_and_audit, interactive_select_target, poll_active_job_loop
+
+
+def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool = False) -> None:
+    task_dir = task_dir.resolve()
+    if not task_dir.is_dir():
+        raise RuntimeError(f"任务目录不存在: {task_dir}")
+
+    prompts_dir = resolve_dir_default(args.prompts_dir, "prompts")
+    servers_dir = resolve_dir_default(args.servers_dir, "servers")
+    scripts_dir = task_dir / "scripts"
+    state_dir = task_dir / "state"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    spec_file = task_dir / "01_spec.md"
+    req_file = task_dir / "00_request.md"
+    review_code_file = state_dir / "review_code.md"
+    hash_lock_file = state_dir / "approved.sha256"
+    escalation_file = task_dir / "03_escalation.md"
+
+    watch = load_watch_state(task_dir)
+
+    cli_overrides: dict[str, Any] = {}
+    if getattr(args, "interactive", False):
+        cli_overrides.update(interactive_select_target(args))
+    for k in (
+        "backend", "workspace", "server_doc", "work_subdir", "lrw_route",
+        "compute_node", "cpu", "mem", "time_limit", "partition", "queue",
+        "maxcpu", "maxnum", "nodes", "ntasks", "outdir", "commands_file",
+        "pbs_flavor", "jobname",
+    ):
+        val = getattr(args, k, None)
+        if val is not None and val != "auto":
+            cli_overrides[k] = val
+
+    bridge: LrwMcpBridge | None = None
+    ws_info: dict[str, Any] = {}
+    try:
+        # Step 0: 在唤醒架构师前自动探测并维护本地/远程集群环境档案（无需人工手填 servers/*.md）
+        servers_dir.mkdir(parents=True, exist_ok=True)
+        local_doc_default = servers_dir / "local.md"
+        if getattr(args, "refresh_env", False) or server_doc_needs_bootstrap(local_doc_default):
+            auto_probe_local_environment(local_doc_default)
+
+        pre_backend = cli_overrides.get("backend")
+        pre_ws = cli_overrides.get("workspace")
+        if (pre_backend == "lrw" or pre_ws) and discover_lrw_mcp_binary(args.mcp_bin):
+            bridge = LrwMcpBridge(args.mcp_bin)
+            if not pre_ws:
+                all_ws = bridge.list_workspaces_detailed()
+                if len(all_ws) == 1:
+                    pre_ws = str(all_ws[0].get("name") or all_ws[0].get("workspace_id"))
+                    cli_overrides["workspace"] = pre_ws
+            if pre_ws:
+                ws_info = bridge.ensure_workspace_ready(str(pre_ws), allow_login_popup=True)
+                ws_doc_name = cli_overrides.get("server_doc") or str(ws_info.get("name") or pre_ws)
+                remote_doc_path = resolve_server_doc_path(servers_dir, ws_doc_name, "lrw")
+                if getattr(args, "refresh_env", False) or server_doc_needs_bootstrap(remote_doc_path):
+                    auto_probe_lrw_environment(bridge, ws_info, remote_doc_path)
+
+        # Step 1: 架构师立项定界 + NEED_ENV_PROBE 自主环境补探闭环（最多自动补探 3 轮，无需用户介入）
+        if not spec_file.is_file():
+            if getattr(args, "skip_architect", False):
+                raise RuntimeError("指定了 --skip-architect，但任务目录下不存在 01_spec.md")
+            if not req_file.is_file():
+                raise RuntimeError(f"缺少需求文件: {req_file}")
+
+            for probe_round in range(1, 4):
+                explicit_hint_lines = [f"- {k.upper()}: {v}" for k, v in cli_overrides.items()]
+                hint_block = (
+                    "用户在命令行显式指定了以下执行目标参数（01_spec.md 头部必须原样采用）：\n" + "\n".join(explicit_hint_lines)
+                    if explicit_hint_lines
+                    else "用户未在命令行强制指定后端，请根据 00_request.md 与可用环境档案合理选择 local 或 lrw。"
+                )
+                pref_doc = cli_overrides.get("server_doc") or (
+                    "local" if cli_overrides.get("backend") == "local" else cli_overrides.get("workspace")
+                )
+                docs_text = build_architect_env_index(servers_dir, preferred_doc=str(pref_doc) if pref_doc else None)
+
+                watch["phase"] = "PLANNING"
+                save_watch_state(task_dir, watch)
+
+                run_agy_agent(
+                    role="architect_plan",
+                    model=getattr(args, "architect_model", MODEL_ARCHITECT),
+                    thinking="high",
+                    system_prompt_file=resolve_role_prompt_file(prompts_dir, "architect"),
+                    instruction=(
+                        f"MODE = PLAN (环境探测轮次 {probe_round}/3)\n{hint_block}\n\n"
+                        f"=== 00_request.md ===\n{req_file.read_text(encoding='utf-8-sig')}\n\n"
+                        f"{docs_text}"
+                    ),
+                    delta_instruction=(
+                        f"MODE = PLAN (环境探测补探完成，第 {probe_round}/3 轮)\n"
+                        f"已按你的请求更新环境索引（原始需求见 {req_file}，若历史已压缩请先回读）：\n{docs_text}"
+                    ) if probe_round > 1 else None,
+                    session_key="architect",
+                    watch=watch,
+                    task_dir=task_dir,
+                    agy_bin=args.agy_bin,
+                    agy_mode=args.agy_mode,
+                    expected_output_file=spec_file,
+                )
+
+                probe_req = parse_need_env_probe(spec_file.read_text(encoding="utf-8-sig"))
+                if not probe_req or probe_round == 3:
+                    break
+                req_tools, req_paths = probe_req
+                print(f"[架构师自主环境补探] 自动上机核查软件={req_tools}, 路径={req_paths} ...")
+                spec_file.unlink(missing_ok=True)
+                if pre_backend == "lrw" or pre_ws:
+                    if bridge is None:
+                        bridge = LrwMcpBridge(args.mcp_bin)
+                    if not ws_info and pre_ws:
+                        ws_info = bridge.ensure_workspace_ready(str(pre_ws), allow_login_popup=True)
+                    ws_doc_name = cli_overrides.get("server_doc") or str(ws_info.get("name") or pre_ws or "hpc_lrw")
+                    rdoc = resolve_server_doc_path(servers_dir, ws_doc_name, "lrw")
+                    auto_probe_lrw_environment(bridge, ws_info, rdoc, extra_tools=req_tools, extra_paths=req_paths)
+                else:
+                    auto_probe_local_environment(local_doc_default, extra_tools=req_tools, extra_paths=req_paths)
+
+        # 处理架构师发起的质疑/争辩闭环 (STATUS: DEBATE / NEED_DEBATE: / NEED_HUMAN:)
+        debate_file = task_dir / "01_debate.md"
+        while True:
+            first_spec_line = read_first_status_line(spec_file)
+            is_debate = first_spec_line.startswith(("STATUS: DEBATE", "NEED_DEBATE:"))
+            is_human = first_spec_line.startswith("NEED_HUMAN:")
+            if not (is_debate or is_human):
+                break
+
+            arch_challenge = spec_file.read_text(encoding="utf-8-sig").strip()
+            spec_file.unlink(missing_ok=True)
+            prev_debate = debate_file.read_text(encoding="utf-8-sig") if debate_file.is_file() else ""
+            updated_debate = (
+                (prev_debate.rstrip() + "\n\n" if prev_debate else "# 架构师立项质疑与学术争辩记录\n\n")
+                + f"## [架构师质疑 @ {now_iso()}]\n{arch_challenge}\n"
+            )
+            write_text_utf8_lf(debate_file, updated_debate)
+            watch["phase"] = "DEBATING" if is_debate else "NEED_HUMAN"
+            save_watch_state(task_dir, watch)
+
+            print(f"\n================ 架构师发起质疑与争辩 ================\n{arch_challenge}\n" + "=" * 54)
+            if not (getattr(args, "interactive", False) and sys.stdin.isatty()):
+                print(
+                    f"[等待你的回应/反驳] 完整质疑已写入: {debate_file}\n"
+                    f"  - 直接回应或反驳架构师: python daemon_runner.py debate {task_dir} -m \"你的理由或反驳依据\"\n"
+                    f"  - 知晓风险强制按原方案推进: python daemon_runner.py debate {task_dir} -m \"已知风险坚持执行\" --force-accept-risk"
+                )
+                return
+
+            user_reply = input("\n请输入你的回应/反驳理由（直接回车暂停退出，输入 FORCE: 开头表示知晓风险强制立项）: ").strip()
+            if not user_reply:
+                print(f"[已暂停] 稍后可通过 `python daemon_runner.py debate {task_dir} -m \"...\"` 继续争辩。")
+                return
+            force_flag = user_reply.upper().startswith("FORCE:")
+            reply_Block = (
+                f"\n## [研究者回应 @ {now_iso()}]"
+                + (" (研究者已声明知晓风险，要求备案异议后强制立项)" if force_flag else "")
+                + f"\n{user_reply}\n"
+            )
+            write_text_utf8_lf(debate_file, debate_file.read_text(encoding="utf-8-sig") + reply_Block)
+            pref_doc = cli_overrides.get("server_doc") or (
+                "local" if cli_overrides.get("backend") == "local" else cli_overrides.get("workspace")
+            )
+            docs_text = build_architect_env_index(servers_dir, preferred_doc=str(pref_doc) if pref_doc else None)
+            explicit_hint_lines = [f"- {k.upper()}: {v}" for k, v in cli_overrides.items()]
+            hint_block = "\n".join(explicit_hint_lines) if explicit_hint_lines else "(无额外命令行覆盖)"
+            debate_goal_note = (
+                "注意：研究者已明确签署知晓风险强制放行（FORCE_ACCEPT_RISK=true），请在 01_spec.md 中客观单列【架构师异议与强行放行风险备案】后予以立项。\n"
+                if force_flag else
+                "请客观评估研究者的最新反驳/补充：若其反驳仍违背统计学或生物学硬逻辑，请继续直白争辩（首行输出 STATUS: DEBATE），绝不无原则顺从！且必须确认目标/大方向之外，核心分析流程与方法细节（每步做什么、工具/统计模型原理、关键参数/阈值、归一化与过滤选择及替代做法差异）也已用直白语言带研究者过清并获确认，再输出正式 01_spec.md；若方法细节尚未讨论透，继续输出 STATUS: DEBATE（每轮 1～3 个要点）。\n"
+            )
+            run_agy_agent(
+                role="architect_debate",
+                model=args.architect_model,
+                thinking="high",
+                system_prompt_file=resolve_role_prompt_file(prompts_dir, "architect"),
+                instruction=(
+                    "MODE = PLAN\n"
+                    + debate_goal_note
+                    + f"命令行约束:\n{hint_block}\n\n"
+                    + f"=== 00_request.md ===\n{req_file.read_text(encoding='utf-8-sig')}\n\n"
+                    + f"=== 01_debate.md (历轮争辩记录) ===\n{debate_file.read_text(encoding='utf-8-sig')}\n\n"
+                    + docs_text
+                ),
+                delta_instruction=(
+                    "MODE = PLAN (续聊增量)\n"
+                    + debate_goal_note
+                    + f"命令行约束:\n{hint_block}\n\n"
+                    + f"=== 研究者本轮回应 ===\n{user_reply}\n\n"
+                    + f"完整记录路径（若历史已压缩请先回读）: {req_file} | {debate_file}"
+                ),
+                session_key="architect",
+                watch=watch,
+                task_dir=task_dir,
+                agy_bin=args.agy_bin,
+                agy_mode=args.agy_mode,
+                expected_output_file=spec_file,
+            )
+
+        spec_meta = parse_spec_header(spec_file)
+        target = build_effective_target(task_dir, spec_meta, cli_overrides, watch.get("target"))
+        server_doc = resolve_server_doc_path(servers_dir, target["server_doc"], target["backend"])
+        watch["target"] = target
+        save_watch_state(task_dir, watch)
+
+        poll_sec = args.poll_interval or (
+            DEFAULT_POLL_LOCAL_SEC if target["backend"] == "local" else DEFAULT_POLL_LRW_SEC
+        )
+        max_retries = args.max_exec_retries
+        max_static = args.max_static_reviews
+
+        if target["backend"] == "lrw":
+            if bridge is None and not getattr(args, "dry_run", False):
+                bridge = LrwMcpBridge(args.mcp_bin)
+            if bridge is not None and not ws_info:
+                ws_info = bridge.ensure_workspace_ready(target["workspace"], allow_login_popup=True)
+            if bridge is not None and server_doc_needs_bootstrap(server_doc):
+                auto_probe_lrw_environment(bridge, ws_info, server_doc)
+        elif server_doc_needs_bootstrap(server_doc):
+            auto_probe_local_environment(server_doc)
+
+        # Resume 特判：若上次 --detach-after-submit 正在 RUNNING，先直接接管轮询与验收，绝不重提！
+        start_attempt = 1
+        feedback_context = (
+            f"首次编写。目标后端 BACKEND={target['backend']}，请严格对照 01_spec.md 在 scripts/ 下生成脚本。"
+        )
+        if is_resume and watch.get("phase") in (
+            "ESCALATED_STATIC_REVIEW",
+            "EXEC_FAILED",
+            "AUDIT_RETRY",
+            "CIRCUIT_BROKEN",
+            "ESCALATED",
+            "ESCALATED_DATA_ANOMALY",
+        ):
+            r_phase = str(watch.get("phase"))
+            chunks: list[str] = [f"【断点续跑接管 | 上一状态={r_phase}】请严格对照以下最新诊断与审核记录修复，勿回退成旧写法："]
+            if escalation_file.is_file():
+                chunks.append(f"=== 03_escalation.md (架构师诊断/裁决) ===\n{read_text_utf8(escalation_file, lossy=True).strip()}")
+            if r_phase == "ESCALATED_STATIC_REVIEW" and review_code_file.is_file():
+                chunks.append(f"=== state/review_code.md ===\n{read_text_utf8(review_code_file, lossy=True).strip()}")
+            if r_phase in ("AUDIT_RETRY", "ESCALATED", "ESCALATED_DATA_ANOMALY"):
+                audit_f = task_dir / "02_audit_result.md"
+                if audit_f.is_file():
+                    chunks.append(f"=== 02_audit_result.md ===\n{read_text_utf8(audit_f, lossy=True).strip()}")
+            if r_phase in ("EXEC_FAILED", "CIRCUIT_BROKEN"):
+                err_logs = sorted(state_dir.glob("err_attempt_*.log"))
+                if err_logs:
+                    chunks.append(f"=== {err_logs[-1].name} ===\n{read_text_utf8(err_logs[-1], lossy=True).strip()}")
+            feedback_context = "\n\n".join(chunks)
+            start_attempt = min(max_retries, max(1, int(watch.get("attempt", 1))))
+            print(f"[断点续跑] 已加载 {r_phase} 诊断/审核上下文，交回工程师修复（attempt={start_attempt}/{max_retries}）。", flush=True)
+
+        if is_resume and watch.get("phase") == "RUNNING" and watch.get("receipt"):
+            print("[断点续跑] 检测到已提交的活动任务句柄，直接附着监控，不重复提交...")
+            rc, log_summary = poll_active_job_loop(task_dir, watch, bridge, poll_sec)
+            cur_attempt = max(1, int(watch.get("attempt", 1)))
+            if rc == 0:
+                verdict = harvest_and_audit(
+                    task_dir=task_dir,
+                    auditor_model=args.auditor_model,
+                    watch=watch,
+                    target=target,
+                    bridge=bridge,
+                    prompts_dir=prompts_dir,
+                    agy_bin=args.agy_bin,
+                    agy_mode=args.agy_mode,
+                )
+                if verdict == "STATUS: PASS":
+                    return
+                if verdict == "STATUS: ESCALATE_ARCHITECT":
+                    watch["phase"] = "ESCALATED"
+                    save_watch_state(task_dir, watch)
+                    run_agy_agent(
+                        role="architect_diagnose",
+                        model=getattr(args, "architect_model", MODEL_ARCHITECT),
+                        thinking="high",
+                        system_prompt_file=resolve_role_prompt_file(prompts_dir, "architect"),
+                        instruction=(
+                            "MODE = DIAGNOSE\n结果审核员上报真实生物学数据异常，请输出 03_escalation.md。\n\n"
+                            f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig')}\n\n"
+                            f"=== 02_audit_result.md ===\n{(task_dir / '02_audit_result.md').read_text(encoding='utf-8-sig')}"
+                        ),
+                        task_dir=task_dir,
+                        agy_bin=args.agy_bin,
+                        agy_mode=args.agy_mode,
+                        expected_output_file=escalation_file,
+                    )
+                    print(
+                        f"\n[已交架构师诊断] 请勿在主对话手改 scripts/、直接上传脚本或绕开守护脚本提交作业。\n"
+                        f"  - 若 {escalation_file.name} 判定为纯工程/代码问题，请直接运行:\n"
+                        f"    python daemon_runner.py resume {task_dir} --skip-architect\n"
+                        f"    （自动把架构师裁决喂给工程师 -> 实际环境 smoke_test -> 异构审核 -> 上锁提交）\n"
+                        f"  - 若涉及科学契约变更或真实数据异常，请先与用户确认并更新 01_spec.md 后再 resume。",
+                        flush=True,
+                    )
+                    sys.exit(1)
+                start_attempt = cur_attempt + 1
+                feedback_context = "上次运行退出码为 0 但结果未通过验收，请对照 02_audit_result.md 修复脚本。"
+            else:
+                write_text_utf8_lf(state_dir / f"err_attempt_{cur_attempt}.log", log_summary)
+                watch["phase"] = "EXEC_FAILED"
+                save_watch_state(task_dir, watch)
+                start_attempt = cur_attempt + 1
+                feedback_context = f"上次运行非零退出，故障摘要已存至 state/err_attempt_{cur_attempt}.log:\n{log_summary}"
+
+        # 主循环：编码 -> 零额度预检 -> 异构审核 -> SHA256 上锁 -> 提交执行 -> 探针结果验收
+        for attempt in range(start_attempt, max_retries + 1):
+            watch["attempt"] = attempt
+            save_watch_state(task_dir, watch)
+            print(
+                f"\n================ 执行轮次 {attempt}/{max_retries} "
+                f"[backend={target['backend']}, target={target['workspace']}] ================"
+            )
+
+            # 支持从 APPROVED 状态直接恢复提交（例如上次跑过 --dry-run）
+            already_approved = False
+            if is_resume and attempt == start_attempt and watch.get("phase") == "APPROVED" and hash_lock_file.is_file():
+                cur_sha, per_file_sha = calc_scripts_sha256(scripts_dir)
+                if cur_sha and cur_sha == hash_lock_file.read_text(encoding="utf-8-sig").strip():
+                    print(f"[断点续跑] 复用已签发且哈希未变的 scripts/ (SHA256={cur_sha[:12]}...)")
+                    already_approved = True
+
+            if not already_approved:
+                approved = False
+                per_file_sha = {}
+                smoke_file = state_dir / "smoke_test.md"
+                smoke_nudge_used = False
+                for rev_round in range(1, max_static + 1):
+                    watch["phase"] = "CODE_WRITING"
+                    save_watch_state(task_dir, watch)
+
+                    # Helium 默认固定 xhigh（禁用 high）；终轮死锁才升 Neon (high) 或可选 Carbon 救援
+                    eng_model = args.engineer_model
+                    if attempt == 1 and rev_round == 1:
+                        eng_thinking = AGY_EXHIGH_FLAG if _is_helium_model(eng_model) else "medium"
+                    elif attempt >= max_retries and rev_round >= max_static - 1:
+                        if getattr(args, "allow_carbon_rescue", False):
+                            eng_model, eng_thinking = MODEL_CARBON_RESCUE, "high"
+                        elif _is_helium_model(eng_model):
+                            eng_model, eng_thinking = args.architect_model, "high"
+                        else:
+                            eng_thinking = "high"
+                    else:
+                        eng_thinking = AGY_EXHIGH_FLAG if _is_helium_model(eng_model) else "high"
+                    eng_session_key = "engineer" if eng_model == args.engineer_model else None
+                    if target["backend"] == "local":
+                        smoke_req = (
+                            f"交审前必在实际本地环境完成极小数据 smoke_test：请在 {state_dir / 'smoke_test'} 内按整洁固定结构"
+                            "（inputs/ 放微型复用样本、outputs/ 放本次产出、run_smoke.py/ps1/sh 作复用入口）"
+                            "运行并验证路径、文件读写、分隔符/表头/ID 匹配与输出格式（严禁放进 scripts/ 或正式 results/）。"
+                            "通过后保留 state/smoke_test/ 方便后续复测（覆盖 outputs/ 并清理多余废弃副本，不要越堆越乱），"
+                            f"并写入 {smoke_file}（首行 STATUS: PASS 或 STATUS: FAIL，40 行内）。"
+                        )
+                    else:
+                        smoke_req = (
+                            f"交审前必在远端实际运行环境完成极小数据 smoke_test（严禁只用本地部分测试冒充 PASS）："
+                            f"请在 {state_dir / 'smoke_test'} 内按整洁固定结构（inputs/ 放微型复用样本、outputs/ 放产出、run_smoke.sh 作复用入口）"
+                            "编写可直接上机运行的 run_smoke.sh（以远端任务根目录为 cwd，调用 ./scripts/...、./smoke_test/inputs/...、./smoke_test/outputs/... "
+                            "及 servers/*.md 中真实工具绝对路径；前 30 行含 set -euo pipefail，UTF-8 无 BOM + LF，严禁 #SBATCH/#PBS/sbatch/qsub/conda activate/|| true/2>/dev/null；"
+                            "严禁放进 scripts/ 或正式 results/）。保留 state/smoke_test/ 方便复测，在 "
+                            f"{smoke_file} 首行写 STATUS: PENDING_REMOTE 并简述测试项；随后由 daemon_runner.py 自动上传至远端计算节点/服务器执行并回写结果。"
+                        )
+                    run_agy_agent(
+                        role="engineer",
+                        model=eng_model,
+                        thinking=eng_thinking,
+                        system_prompt_file=resolve_role_prompt_file(prompts_dir, "engineer"),
+                        instruction=(
+                            f"目标执行后端: BACKEND={target['backend']} (LRW_ROUTE={target['lrw_route']})\n"
+                            f"环境档案文件: {server_doc}\n"
+                            f"修改背景与要求:\n{feedback_context}\n\n"
+                            f"{smoke_req}\n\n"
+                            f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig')}"
+                        ),
+                        delta_instruction=(
+                            f"【续聊增量返工 | attempt={attempt}, review_round={rev_round}】\n"
+                            f"后端: BACKEND={target['backend']} (LRW_ROUTE={target['lrw_route']})\n"
+                            f"修改背景与要求:\n{feedback_context}\n\n"
+                            f"{smoke_req}\n"
+                            f"锚点路径（若历史已压缩请先回读）: spec={spec_file} | scripts={scripts_dir} | env={server_doc} | smoke={smoke_file}"
+                        ),
+                        session_key=eng_session_key,
+                        watch=watch,
+                        task_dir=task_dir,
+                        agy_bin=args.agy_bin,
+                        agy_mode=args.agy_mode,
+                    )
+
+                    pre_hash, per_file_sha = calc_scripts_sha256(scripts_dir)
+                    if not pre_hash:
+                        feedback_context = "错误：scripts/ 下未检测到任何脚本文件，请在 scripts/ 下写入代码。"
+                        continue
+
+                    # 零额度前置硬规则闸门（拦截低级语法/套壳/吞错/未登记软件路径，不花审核额度）
+                    gate_errors = zero_token_pre_gate(scripts_dir, server_doc, target)
+                    if gate_errors:
+                        gate_report = "STATUS: REJECTED\n\n[零额度硬规则闸门拦截]\n- " + "\n- ".join(gate_errors)
+                        write_text_utf8_lf(review_code_file, gate_report + "\n")
+                        print(f"[预检拦截] 命中 {len(gate_errors)} 条硬规则，直接打回工程师修复（零审核 Token）。")
+                        feedback_context = f"未通过前置硬规则预检（第 {rev_round} 次），请逐条修正:\n{gate_report}"
+                        continue
+
+                    # 零额度 + 实际运行环境 smoke_test（本地核验工程师报告；远端自动上传 run_smoke.sh 至集群实跑）
+                    smoke_state = "pass"
+                    if target["backend"] == "local":
+                        smoke_state, smoke_err = check_engineer_smoke_test(smoke_file, scripts_dir)
+                        if smoke_state == "fail":
+                            print("[自测拦截] 本地 smoke_test 未通过，直接打回工程师修复（零审核 Token）。")
+                            feedback_context = smoke_err or "smoke_test 未通过，请修复后重跑。"
+                            continue
+                        if smoke_state in ("missing", "stale") and not smoke_nudge_used and rev_round < max_static:
+                            smoke_nudge_used = True
+                            print(f"[自测拦截] 本地 smoke_test 状态={smoke_state}，打回工程师补跑极小数据测试（零审核 Token）。")
+                            feedback_context = smoke_err or "请在实际本地环境补跑极小数据 smoke_test 并写入 state/smoke_test.md。"
+                            continue
+                        if smoke_state in ("missing", "stale"):
+                            print(f"[自测告警] 本地 smoke_test 仍为 {smoke_state}，继续交审并在审核上下文显式标注。", flush=True)
+                    else:
+                        smoke_script_errs = zero_token_smoke_script_gate(state_dir / "smoke_test", target)
+                        if smoke_script_errs:
+                            smoke_err_msg = "STATUS: REJECTED\n\n[远端 smoke_test 脚本预检拦截]\n- " + "\n- ".join(smoke_script_errs)
+                            print(f"[自测拦截] 远端 run_smoke.sh 预检命中 {len(smoke_script_errs)} 条问题，打回工程师修复（零审核 Token）。")
+                            feedback_context = smoke_err_msg
+                            continue
+                        if getattr(args, "dry_run", False):
+                            smoke_state = "dry_run"
+                            write_text_utf8_lf(
+                                smoke_file,
+                                "STATUS: PENDING_REMOTE\n- [Dry-Run] 已通过 run_smoke.sh 静态预检，按 --dry-run 未连接远端执行。\n",
+                            )
+                            print("[Dry-Run] 已跳过远端 smoke_test 实际执行。", flush=True)
+                        else:
+                            assert bridge is not None
+                            smoke_ok, smoke_report = run_remote_smoke_test(bridge, ws_info, task_dir, target, smoke_file)
+                            if not smoke_ok:
+                                print("[远端自测拦截] 远端实际环境 smoke_test 未通过，直接打回工程师修复（零审核 Token）。")
+                                feedback_context = (
+                                    f"远端实际运行环境 smoke_test 失败（第 {rev_round} 次），请结合以下真实日志修复脚本或 smoke_test 后重提交:\n"
+                                    f"{smoke_report}"
+                                )
+                                continue
+
+                    # 单轮纯文本直喂代码审核员（短纯 Shell 用 medium，含 Python/R 或 >=60 行用 high）
+                    watch["phase"] = "CODE_REVIEWING"
+                    save_watch_state(task_dir, watch)
+                    s_files = list_clean_script_files(scripts_dir)
+                    total_lines = sum(len(f.read_text(encoding="utf-8-sig").splitlines()) for f in s_files)
+                    rev_thinking = "medium" if (total_lines < 80 and rev_round == 1) else "high"
+                    smoke_context = (
+                        read_text_utf8(smoke_file, lossy=True).strip()
+                        if smoke_file.is_file()
+                        else "(未生成 state/smoke_test.md)"
+                    )
+                    if smoke_state == "stale":
+                        smoke_context = f"[注意：该记录早于 scripts/ 最新修改]\n{smoke_context}"
+
+                    packed_review = (
+                        f"目标后端: BACKEND={target['backend']}\n"
+                        f"=== 环境档案 ({server_doc.name}) ===\n{server_doc.read_text(encoding='utf-8-sig')}\n\n"
+                        f"=== 工程师极小数据 smoke_test 记录 (state/smoke_test.md) ===\n{smoke_context}\n\n"
+                        + pack_files_for_single_turn_review(spec_file, scripts_dir)
+                    )
+                    run_agy_agent(
+                        role="code_reviewer",
+                        model=args.reviewer_model,
+                        thinking=rev_thinking,
+                        system_prompt_file=resolve_role_prompt_file(prompts_dir, "code_reviewer"),
+                        instruction=packed_review,
+                        task_dir=task_dir,
+                        agy_bin=args.agy_bin,
+                        agy_mode=args.agy_mode,
+                        expected_output_file=review_code_file,
+                    )
+
+                    post_hash, per_file_sha = calc_scripts_sha256(scripts_dir)
+                    status_line = read_first_status_line(review_code_file)
+                    if post_hash == pre_hash and status_line == "STATUS: APPROVED":
+                        write_text_utf8_lf(hash_lock_file, post_hash)
+                        watch["phase"] = "APPROVED"
+                        watch["approved_sha256"] = post_hash
+                        watch["per_file_sha256"] = per_file_sha
+                        save_watch_state(task_dir, watch)
+                        approved = True
+                        print(f"[代码签发通过] SHA256={post_hash[:12]}...")
+                        break
+
+                    feedback_context = (
+                        f"代码审核未通过（第 {rev_round} 次），请按以下审核意见逐条修改:\n"
+                        f"{review_code_file.read_text(encoding='utf-8-sig') if review_code_file.is_file() else '(审核员未生成有效审核文件，请检查脚本并重试)'}"
+                    )
+
+                if not approved:
+                    watch["phase"] = "ESCALATED_STATIC_REVIEW"
+                    save_watch_state(task_dir, watch)
+                    run_agy_agent(
+                        role="architect_diagnose",
+                        model=getattr(args, "architect_model", MODEL_ARCHITECT),
+                        thinking="high",
+                        system_prompt_file=resolve_role_prompt_file(prompts_dir, "architect"),
+                        instruction=(
+                            "MODE = DIAGNOSE\n脚本连续多次未通过静态代码审核，请读取以下审核记录诊断是否方案冲突，输出 03_escalation.md。\n\n"
+                            f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig')}\n\n"
+                            f"=== state/review_code.md ===\n{review_code_file.read_text(encoding='utf-8-sig')}"
+                        ),
+                        task_dir=task_dir,
+                        agy_bin=args.agy_bin,
+                        agy_mode=args.agy_mode,
+                        expected_output_file=escalation_file,
+                    )
+                    print(
+                        f"\n[已交架构师诊断] 请勿在主对话手改 scripts/、直接上传脚本或绕开守护脚本提交作业。\n"
+                        f"  - 若 {escalation_file.name} 判定为纯工程/代码问题，请直接运行:\n"
+                        f"    python daemon_runner.py resume {task_dir} --skip-architect\n"
+                        f"    （自动把架构师裁决喂给工程师 -> 实际环境 smoke_test -> 异构审核 -> 上锁提交）\n"
+                        f"  - 若涉及科学契约变更或真实数据异常，请先与用户确认并更新 01_spec.md 后再 resume。",
+                        flush=True,
+                    )
+                    sys.exit(1)
+
+            # Dry-run 到此安全结束
+            if getattr(args, "dry_run", False):
+                print(f"[Dry-Run 完成] 脚本已通过异构审核并上锁: {hash_lock_file}")
+                return
+
+            # 提交前二次校验哈希锁
+            now_sha, per_file_sha = calc_scripts_sha256(scripts_dir)
+            locked_sha = hash_lock_file.read_text(encoding="utf-8-sig").strip()
+            if now_sha != locked_sha:
+                raise RuntimeError("安全拦截：scripts/ 内容与签发 SHA256 不一致，拒绝启动执行！")
+
+            # 启动本地或远程任务
+            if target["backend"] == "local":
+                receipt = launch_local_job(task_dir, target)
+            else:
+                assert bridge is not None
+                if target["lrw_route"] == "array":
+                    receipt = launch_lrw_array_job(bridge, ws_info, task_dir, target, per_file_sha)
+                else:
+                    receipt = launch_lrw_job(bridge, ws_info, task_dir, target, per_file_sha)
+
+            watch["phase"] = "RUNNING"
+            watch["receipt"] = receipt
+            save_watch_state(task_dir, watch)
+
+            if getattr(args, "detach_after_submit", False):
+                hid = receipt.get("job_id") or receipt.get("task_id") or receipt.get("pid")
+                print(
+                    f"[后台已提交并脱离终端] backend={target['backend']} | handle={hid}\n"
+                    f"  - 查看实时状态与日志: python daemon_runner.py status {task_dir}\n"
+                    f"  - 跑完后继续验收归档: python daemon_runner.py resume {task_dir}"
+                )
+                return
+
+            # 阻塞轮询直至完成
+            rc, log_summary = poll_active_job_loop(task_dir, watch, bridge, poll_sec)
+            if rc != 0:
+                err_log_file = state_dir / f"err_attempt_{attempt}.log"
+                write_text_utf8_lf(err_log_file, log_summary)
+                watch["phase"] = "EXEC_FAILED"
+                save_watch_state(task_dir, watch)
+                print(f"[运行失败] 第 {attempt} 轮非零退出 (rc={rc})，去噪日志已存至 {err_log_file.name}")
+                if attempt == max_retries:
+                    break
+                feedback_context = (
+                    f"第 {attempt} 次运行非零退出，请根据以下去噪日志与故障签名定位修复（严禁吞错绕过）:\n{log_summary}"
+                )
+                continue
+
+            # 零退出码 -> 探针体检与结果审核
+            verdict = harvest_and_audit(
+                task_dir=task_dir,
+                auditor_model=args.auditor_model,
+                watch=watch,
+                target=target,
+                bridge=bridge,
+                prompts_dir=prompts_dir,
+                agy_bin=args.agy_bin,
+                agy_mode=args.agy_mode,
+            )
+            if verdict == "STATUS: PASS":
+                harvest_engineer_env_updates(scripts_dir, server_doc, target, bridge, ws_info)
+                if getattr(args, "with_viz", False):
+                    run_visual_designer_workflow(task_dir=task_dir, args=args, bridge=bridge, ws_info=ws_info)
+                return
+            if verdict == "STATUS: ESCALATE_ARCHITECT":
+                watch["phase"] = "ESCALATED_DATA_ANOMALY"
+                save_watch_state(task_dir, watch)
+                print("[生物学数据异常] 停止盲目重跑，移交架构师输出 03_escalation.md...")
+                run_agy_agent(
+                    role="architect_diagnose",
+                    model=getattr(args, "architect_model", MODEL_ARCHITECT),
+                    thinking="high",
+                    system_prompt_file=resolve_role_prompt_file(prompts_dir, "architect"),
+                    instruction=(
+                        "MODE = DIAGNOSE\n结果审核员发现真实生物学数据异常，请输出 03_escalation.md 供研究者拍板。\n\n"
+                        f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig')}\n\n"
+                        f"=== 02_audit_result.md ===\n{(task_dir / '02_audit_result.md').read_text(encoding='utf-8-sig')}"
+                    ),
+                    task_dir=task_dir,
+                    agy_bin=args.agy_bin,
+                    agy_mode=args.agy_mode,
+                    expected_output_file=escalation_file,
+                )
+                sys.exit(1)
+
+            watch["phase"] = "AUDIT_RETRY"
+            save_watch_state(task_dir, watch)
+            print(f"[结果被打回] 第 {attempt} 轮未通过结果验收，打回工程师重修。")
+            feedback_context = (
+                "程序退出码虽为 0，但结果未通过验收，请对照以下 02_audit_result.md 修复代码:\n"
+                f"{(task_dir / '02_audit_result.md').read_text(encoding='utf-8-sig') if (task_dir / '02_audit_result.md').is_file() else '(结果审核员未生成有效验收文件)'}"
+            )
+
+        # 超出最大重试次数触发熔断
+        watch["phase"] = "CIRCUIT_BROKEN"
+        save_watch_state(task_dir, watch)
+        print("[触发熔断] 已达最大执行/验收重试上限，唤醒架构师汇总诊断...")
+        err_History = "\n\n".join(
+            f"=== {p.name} ===\n{p.read_text(encoding='utf-8-sig')}"
+            for p in sorted(state_dir.glob("err_attempt_*.log"))
+        )
+        run_agy_agent(
+            role="architect_diagnose",
+            model=getattr(args, "architect_model", MODEL_ARCHITECT),
+            thinking="high",
+            system_prompt_file=resolve_role_prompt_file(prompts_dir, "architect"),
+            instruction=(
+                f"MODE = DIAGNOSE\n连续 {max_retries} 次执行或结果验收失败触发熔断，请综合报错与审核记录输出 03_escalation.md。\n\n"
+                f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig')}\n\n"
+                f"{err_History}"
+            ),
+            task_dir=task_dir,
+            agy_bin=args.agy_bin,
+            agy_mode=args.agy_mode,
+            expected_output_file=escalation_file,
+        )
+        sys.exit(1)
+    finally:
+        if bridge is not None:
+            bridge.close()
