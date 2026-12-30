@@ -73,7 +73,7 @@ runner="skills/lrw-bio-orchestrator/scripts/daemon_runner.py"
 # 检查本地与远程工作区
 python "$runner" workspaces
 
-# 已有 01_spec.md 时交由守护闭环执行（默认持续零 Token 监控直至验收归档；仅手动关终端时才加 --detach-after-submit）
+# 已有 01_spec.md 时交由守护闭环执行（提交后持续零 Token 监控直至验收归档）
 python "$runner" run <task_dir> --skip-architect --backend lrw --workspace <ws_name>
 
 # 原生提交 workspace_submit 并行作业阵列

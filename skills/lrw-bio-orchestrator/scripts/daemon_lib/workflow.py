@@ -266,7 +266,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
         elif server_doc_needs_bootstrap(server_doc):
             auto_probe_local_environment(server_doc)
 
-        # Resume 特判：若上次 --detach-after-submit 正在 RUNNING，先直接接管轮询与验收，绝不重提！
+        # Resume 特判：若上次进程中断前仍在 RUNNING，先直接接管轮询与验收，绝不重提！
         start_attempt = 1
         feedback_context = (
             f"首次编写。目标后端 BACKEND={target['backend']}，请严格对照 01_spec.md 在 scripts/ 下生成脚本。"
@@ -604,17 +604,6 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
             watch["phase"] = "RUNNING"
             watch["receipt"] = receipt
             save_watch_state(task_dir, watch)
-
-            if getattr(args, "detach_after_submit", False):
-                hid = receipt.get("job_id") or receipt.get("task_id") or receipt.get("pid")
-                jname = ((receipt.get("batch") or {}).get("options") or {}).get("jobname") or "-"
-                print(
-                    f"[后台已提交并脱离终端（显式传入 --detach-after-submit，本机不留监控进程）] "
-                    f"backend={target['backend']} | handle={hid} | jobname={jname}\n"
-                    f"  - 查看实时状态与日志: python daemon_runner.py status {task_dir}\n"
-                    f"  - 附着持续监控并在跑完后自动验收归档（不加 --detach-after-submit）: python daemon_runner.py resume {task_dir}"
-                )
-                return
 
             # 阻塞轮询直至完成
             rc, log_summary = poll_active_job_loop(task_dir, watch, bridge, poll_sec)

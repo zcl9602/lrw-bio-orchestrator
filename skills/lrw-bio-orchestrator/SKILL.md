@@ -61,7 +61,7 @@ python $runner workspaces
 # 仅在架构师要求 NEED_ENV_PROBE 时补探环境
 python $runner probe-env --backend lrw --workspace <工作区名> --tools codeml,mcscanx
 
-# 已有架构师定稿的 01_spec.md 时，跳过重复立项直接跑执行闭环（默认持续零 Token 后台监控并自动验收归档，勿加 --detach-after-submit）
+# 已有架构师定稿的 01_spec.md 时，跳过重复立项直接跑执行闭环（提交后持续零 Token 后台监控并自动验收归档）
 python $runner run <任务目录> --skip-architect --backend lrw --workspace <工作区名>
 python $runner run <任务目录> --skip-architect -i --with-viz
 
