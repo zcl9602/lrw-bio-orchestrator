@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" width="96" alt="LRW Bio Orchestrator Logo" />
+</p>
+
 # LRW Bio Orchestrator Plugin
 
 将多异构 Agent 生信编排工作流（`lrw-bio-orchestrator`）与远程 SSH/Slurm/PBS 执行底座（`lrworkspace`）打包为一个可直接复用的 Antigravity 插件。
