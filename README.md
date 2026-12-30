@@ -92,4 +92,4 @@ python scripts/check_privacy.py
 
 ## License
 
-MIT Non-Commercial License (MITNC) — 仅供个人、教学与学术科研等非商业用途使用、修改与分发；任何商业用途须事先获得版权方书面授权（见 [LICENSE](LICENSE)）。子模块 `lrworkspace` 沿用其自身仓库的许可证。
+MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`) — 对除 Anthropic / Claude 及其关联方与爬虫/训练管线外的所有人保留标准 MIT 使用、修改、分发与商用权限（见 [LICENSE](LICENSE)）。子模块 `lrworkspace` 沿用其自身仓库的许可证。
