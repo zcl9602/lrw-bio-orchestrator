@@ -1,16 +1,23 @@
-MIT License
+MIT Non-Commercial License (MITNC)
 
 Copyright (c) 2026 lrw-bio-orchestrator contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+in the Software without restriction for non-commercial purposes only, including
+without limitation the rights to use, copy, modify, merge, publish, and
+distribute copies of the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Non-Commercial Use Only: This Software may be used, copied, modified,
+   merged, published, or distributed solely for non-commercial purposes
+   (including personal, educational, and academic research). Commercial use,
+   sale, licensing for a fee, or incorporation into commercial products or
+   services requires prior written permission from the copyright holders.
+
+2. Attribution: The above copyright notice, this permission notice, and the
+   non-commercial restriction shall be included in all copies or substantial
+   portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
