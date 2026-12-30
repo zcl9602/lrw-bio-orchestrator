@@ -3311,7 +3311,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
             debate_goal_note = (
                 "注意：研究者已明确签署知晓风险强制放行（FORCE_ACCEPT_RISK=true），请在 01_spec.md 中客观单列【架构师异议与强行放行风险备案】后予以立项。\n"
                 if force_flag else
-                "请客观评估研究者的最新反驳/补充：若其依据成立且消除了硬伤，请输出正式 01_spec.md；若其反驳仍违背统计学或生物学硬逻辑，请继续直白争辩（首行输出 STATUS: DEBATE），绝不无原则顺从！\n"
+                "请客观评估研究者的最新反驳/补充：若其反驳仍违背统计学或生物学硬逻辑，请继续直白争辩（首行输出 STATUS: DEBATE），绝不无原则顺从！且必须确认目标/大方向之外，核心分析流程与方法细节（每步做什么、工具/统计模型原理、关键参数/阈值、归一化与过滤选择及替代做法差异）也已用直白语言带研究者过清并获确认，再输出正式 01_spec.md；若方法细节尚未讨论透，继续输出 STATUS: DEBATE（每轮 1～3 个要点）。\n"
             )
             run_agy_agent(
                 role="architect_debate",
@@ -4108,7 +4108,7 @@ def cmd_debate(args: argparse.Namespace) -> None:
     debate_note = (
         "研究者已显式传入 --force-accept-risk 签署风险知情放行：请停止阻断，输出正式 `01_spec.md`，但必须在第 1 节原样保留【架构师异议与强行放行风险备案】，绝不粉饰潜在统计或生物学缺陷。\n"
         if args.force_accept_risk
-        else "请以平等学术同行身份审视研究者的回应：若其补充的生物学背景/约束确实成立，请采纳并输出正式 `01_spec.md`；若其辩解在方法学、统计功效或对照设计上依然站不住脚，请继续首行输出 `STATUS: DEBATE` 与其据理力争，绝不盲从！\n"
+        else "请以平等学术同行身份审视研究者的回应：若其辩解在方法学、统计功效或对照设计上依然站不住脚，请继续首行输出 `STATUS: DEBATE` 与其据理力争，绝不盲从！仅当科学硬伤已消除、且目标/大方向与核心分析流程及方法细节（每步做什么、工具/统计模型原理、关键参数/阈值、归一化与过滤选择及替代做法差异）均已用直白语言带研究者讨论透并获确认时，才输出正式 `01_spec.md`；否则继续输出 `STATUS: DEBATE`（每轮 1～3 个要点）。\n"
     )
     run_agy_agent(
         role="architect_debate",

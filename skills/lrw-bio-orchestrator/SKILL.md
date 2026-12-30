@@ -27,7 +27,7 @@ description: >-
 当用户主动启动 `lrw-bio-orchestrator` 任务时，按以下顺序执行：
 
 1. **第一步立即创建架构师 subagent 并与用户充分讨论**：调用 `define_subagent` 定义 `bio-architect`（`EnableWriteTools: false`, `EnableMCPTools: false`, `EnableSubagentTools: false`，系统提示词取自本插件目录下的 `agents/bio-architect.md`，相对本 `SKILL.md` 为 `../../agents/bio-architect.md`），随即调用 `invoke_subagent`（`Role: "Bio Architect"`；按角色要求使用 `Gemini Neon (High)`，否则 `inherit`），直接把任务目标、已知输入/工作区以及对应 `servers/*.md` 路径和精简摘要（仅调度器/核数内存/已核实工具名/未预装项，**不要粘贴全文**）交给它先做前提审视与方案设计。
-   - **首次设计必须走多轮交互式讨论**：架构师每轮通过 `STATUS: DEBATE` 聚焦抛出 1～3 个核心问题、权衡或质疑；主对话原样转达（合适时可直接用 `ask_question` 或自然对话交互），等用户回应后再用 `send_message` 回传给同一架构师 subagent 继续收敛，**禁止主对话替用户默认确认或跳过讨论**；
+   - **首次设计必须走多轮交互式讨论（大方向 + 分析方法细节）**：架构师每轮通过 `STATUS: DEBATE` 聚焦抛出 1～3 个核心问题、权衡或质疑——既要对齐任务目标和大方向，也必须把**逐步分析流程与方法细节**（每步做什么、数据转换、工具/统计模型原理、关键参数/阈值、替代方案差异与常见陷阱）用直白语言带用户过清并确认理解；主对话原样转达（合适时可直接用 `ask_question` 或自然对话交互），等用户回应后再用 `send_message` 回传给同一架构师 subagent 继续收敛，**禁止主对话替用户默认确认、跳过方法细节或跳过讨论**；
    - **定稿后代码问题免打扰**：方案一旦在首轮讨论确定，后续因纯代码/工程问题（不改变科学问题、分组、核心阈值或输入输出契约）需要架构师时，由架构师自行拍板推进，不再拉起用户讨论（仅发 `[摘要]`）；涉及科学契约变更或真实数据异常时才交回用户；
    - 若返回 `NEED_ENV_PROBE`：跑一次 `daemon_runner.py probe-env ...`，再把结果回传给该 subagent；
    - 只有双方充分讨论确认并收到正式 `01_spec.md` 后，才落盘到 `<任务目录>/01_spec.md`（同步留一份 `00_request.md`）。
