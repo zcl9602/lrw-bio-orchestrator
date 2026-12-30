@@ -22,7 +22,7 @@
 
 - Python `3.10+`
 - Antigravity（以及可调用的 `agy` CLI，用于 `daemon_runner.py` 拉起独立角色进程）
-- 如需从源码编译 `lrworkspace`：Rust Toolchain（`cargo`）
+- （可选）仅当需要 `--from-source` 自行编译 `lrworkspace` 时才需要 Rust Toolchain（`cargo`）；默认直接下载 GitHub Releases 预编译包，无需 Rust。
 
 ## 快速安装
 
@@ -39,8 +39,11 @@ cd lrw-bio-orchestrator
 # 仅检查当前环境
 python scripts/install_lrw.py --check
 
-# 自动安装（优先使用已有安装；否则从 lrworkspace/ 子模块编译并安装到 ~/.local/bin）
+# 自动安装（默认从 GitHub Releases 下载对应平台预编译包并校验 SHA256，安装到 ~/.local/bin）
 python scripts/install_lrw.py
+
+# 若需自行从 lrworkspace/ 子模块源码编译
+python scripts/install_lrw.py --from-source --init-submodule
 ```
 
 确保 `~/.local/bin`（Windows 为 `%USERPROFILE%\.local\bin`）在你的 `PATH` 中，并确认 `lrworkspace-mcp --version` 正常输出。
