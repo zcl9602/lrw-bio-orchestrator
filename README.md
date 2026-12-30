@@ -21,7 +21,6 @@
 - **`lrworkspace`（Git submodule + MCP 配置）**：
   - 通过 `.gitmodules` 关联公开仓库 [lrworkspace](https://github.com/zcl9602/lrworkspace)（不把平台相关大体积二进制直接塞进仓库）。
   - 提供跨平台安装脚本 `scripts/install_lrw.py` 与 `mcp_config.json`（服务名 `lrw-bio-orchestrator_lrworkspace`，避免与用户已有全局 `lrworkspace` 冲突）。
-- **隐私审计脚本（`scripts/check_privacy.py`）**：提交/发版前一键扫描个人路径、用户名、邮箱、IP、私钥与真实服务器档案。
 
 ## 前置依赖
 
@@ -89,11 +88,6 @@ python "$runner" resume <task_dir> --skip-architect
 ## 隐私与安全说明
 
 - 本仓库不包含任何真实服务器主机名、用户名、工作区 UUID、本地个人路径、SSH 密钥、API Token 或 `servers/*.md` 环境档案。
-- 提交任何改动前请先运行：
-
-```bash
-python scripts/check_privacy.py
-```
 
 ## License
 

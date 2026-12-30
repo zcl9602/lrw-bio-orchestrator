@@ -10,6 +10,7 @@ import re
 import signal
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from .core import IS_WINDOWS, now_iso, read_text_utf8, write_text_utf8_lf
 
@@ -30,6 +31,7 @@ ALERT_PHASES = {
     "ESCALATED_STATIC_REVIEW",
     "ESCALATED_DATA_ANOMALY",
     "AUDIT_RETRY",
+    "AUDIT_ERROR",
     "CIRCUIT_BROKEN",
     "CANCELLED",
 }
@@ -46,9 +48,13 @@ def save_watch_state(task_dir: Path, state: dict[str, Any]) -> None:
         except Exception:
             prev_phase = ""
     state["updated_at"] = now_iso()
-    tmp = state_dir / "job_watch.json.tmp"
-    write_text_utf8_lf(tmp, json.dumps(state, ensure_ascii=False, indent=2))
-    tmp.replace(watch_file)
+    tmp = state_dir / f"job_watch.{os.getpid()}.tmp"
+    try:
+        write_text_utf8_lf(tmp, json.dumps(state, ensure_ascii=False, indent=2))
+        tmp.replace(watch_file)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     new_phase = str(state.get("phase") or "")
     if new_phase and new_phase != prev_phase:
         tag = "异常" if new_phase in ALERT_PHASES else "摘要"
@@ -268,8 +274,8 @@ def parse_spec_header(spec_file: Path) -> dict[str, str]:
         if ":" not in stripped:
             continue
         k, v = stripped.split(":", 1)
-        k = k.strip().upper()
-        v = v.strip()
+        k = k.strip().strip("*`").strip().upper()
+        v = v.strip().strip("*`").strip()
         if k in allowed_keys and v and not v.startswith("<"):
             meta[k] = v
     return meta

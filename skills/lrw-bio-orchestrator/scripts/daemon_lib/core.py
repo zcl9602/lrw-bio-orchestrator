@@ -11,6 +11,7 @@ import shlex
 import shutil
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 
 MODEL_ARCHITECT = os.environ.get("AGY_MODEL_ARCHITECT", "neon")            # High: 科学质疑、与用户争辩、立项与熔断诊断
@@ -200,30 +201,6 @@ def resolve_agy_model_and_effort(model: str, thinking: str) -> tuple[str, str | 
     return raw_model, tier
 
 
-def parse_agy_stream_json(stdout_text: str) -> tuple[str, dict[str, Any] | None]:
-    """解析 `agy --input-format stream-json --output-format stream-json` 的 NDJSON 输出"""
-    deltas: list[str] = []
-    final_result: dict[str, Any] | None = None
-    for line in stdout_text.splitlines():
-        s = line.strip()
-        if not s or not s.startswith("{"):
-            continue
-        try:
-            obj = json.loads(s)
-        except json.JSONDecodeError:
-            continue
-        ev = obj.get("event")
-        if ev == "step_update":
-            su = obj.get("step_update") or {}
-            if su.get("step_type") == "agent_response" and isinstance(su.get("text_delta"), str):
-                deltas.append(su["text_delta"])
-        elif ev == "result" and isinstance(obj.get("result"), dict):
-            final_result = obj["result"]
-    if final_result is not None and isinstance(final_result.get("response"), str):
-        return final_result["response"], final_result
-    return "".join(deltas), final_result
-
-
 def now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")
 
@@ -286,11 +263,11 @@ def discover_lrw_mcp_config(explicit_path: str | None = None) -> tuple[str | Non
     extra_env: dict[str, str] = {}
     claude_cmd: str | None = None
     mcp_cfg_candidates: list[Path] = []
-    for root in _iter_candidate_roots():
-        mcp_cfg_candidates.extend([root / ".claude.json", root / "mcp.json", root / "mcp_config.json"])
-    homes_for_cfg = {Path.home()}
+    homes_for_cfg: list[Path] = [Path.home()]
     if IS_WINDOWS and os.environ.get("USERNAME"):
-        homes_for_cfg.add(Path("C:/Users") / os.environ["USERNAME"])
+        user_home = Path("C:/Users") / os.environ["USERNAME"]
+        if user_home not in homes_for_cfg:
+            homes_for_cfg.append(user_home)
     for h in homes_for_cfg:
         mcp_cfg_candidates.extend([
             h / ".agent" / "mcp.json",
@@ -298,6 +275,8 @@ def discover_lrw_mcp_config(explicit_path: str | None = None) -> tuple[str | Non
             h / ".gemini" / "settings.json",
             h / "Claude" / ".claude.json",
         ])
+    for root in _iter_candidate_roots():
+        mcp_cfg_candidates.extend([root / ".claude.json", root / "mcp.json", root / "mcp_config.json"])
     for cj in mcp_cfg_candidates:
         if cj.is_file():
             try:

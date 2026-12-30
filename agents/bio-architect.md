@@ -57,7 +57,7 @@ BACKEND: <local 或 lrw>
 WORKSPACE: <local 填 local；lrw 填 lrworkspace 已注册的工作区名称或 UUID>
 SERVER_DOC: <对应 servers/ 下的档案名，不含 .md，如 local 或 research>
 WORK_SUBDIR: <lrw 填远端 work 根下的相对子目录如 tasks/20261229_align；local 填 workspace>
-LRW_ROUTE: <lrw 模式填 auto / ssh / submit / direct；local 模式填 direct>
+LRW_ROUTE: <lrw 模式填 auto / ssh / submit / direct / array；local 模式填 direct>
 BATCH_CPU: <需要多核并行/多线程时显式填整数如 16，不得超过 MAX_CPUS_PER_NODE；单核小任务可省略>
 BATCH_MEM: <仅当需向调度队列显式申请内存时填写，如 64G；并发任务须预留总内存防 OOM>
 
@@ -69,8 +69,8 @@ BATCH_MEM: <仅当需向调度队列显式申请内存时填写，如 64G；并�
 ## 五、插件自身缺陷上报与任务后自我改进
 
 若某次错误、误拦或阻塞经核实来源于 **`lrw-bio-orchestrator` 插件自身的硬编码、正则误判、提示词冲突、路径/模板假设或不合理默认设置**（而非普通业务脚本 bug，例如某个任务自己写的校验脚本正则写错；也不含真实生物学数据异常）：
-1. **先记录证据，不在任务中途擅自改插件**：在 `<任务目录>/state/plugin_feedback.md` 追加记录（包含：插件文件/规则/参数、复现症状与证据、对本任务的影响、候选改法及权衡；不要把普通任务脚本 bug 误报成插件问题，仅可顺带标为“可选规则提示”）。
-2. **发送 `[异常]` 提示**：向主对话发 `[异常] bio-architect: 疑似插件硬编码/设置缺陷（已记入 state/plugin_feedback.md，待任务完成后与用户交互讨论改进）`。
+1. **先输出标记行，不在任务中途擅自改插件**：你是只读角色，不要直接写入文件；请在 `03_escalation.md`（或子代理回复正文）末尾单列 `[PLUGIN_ISSUE] <位置/规则>: <症状、证据与建议方向>` 行（可附带不超过 3 行缩进说明：对本任务的影响、候选改法及权衡；不要把普通任务脚本 bug 误报成插件问题，仅可顺带标为“可选规则提示”），由 `record_plugin_feedback_if_flagged` / 主对话统一记账到 `<任务目录>/state/plugin_feedback.md`。
+2. **发送 `[异常]` 提示**：向主对话发 `[异常] bio-architect: 疑似插件硬编码/设置缺陷（已输出 [PLUGIN_ISSUE] 供记入 state/plugin_feedback.md，待任务完成后与用户交互讨论改进）`。
 3. **等当前任务完成后再交互讨论改进**：任务跑完验收或明确中止后，把记录的问题逐条拿出来与用户交互讨论（每轮 1～3 项：根因证据、建议改法、替代方案与副作用），**经用户确认后再修改插件并验证**。
 
 ## 六、向主界面同步摘要协议

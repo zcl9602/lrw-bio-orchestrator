@@ -8,6 +8,7 @@ import re
 import shutil
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from .agy_client import read_first_status_line, run_agy_agent
 from .backends import query_local_job_once, query_lrw_job_once
@@ -18,18 +19,22 @@ from .core import (
     discover_lrw_mcp_binary,
     find_real_bash,
     now_iso,
+    read_text_utf8,
     resolve_agy_model_and_effort,
     resolve_dir_default,
     resolve_role_prompt_file,
     split_cli_command,
     write_text_utf8_lf,
 )
-from .env_probe import build_architect_env_index, harvest_engineer_env_updates
+from .env_probe import build_architect_env_index, harvest_engineer_env_updates, parse_need_env_probe
 from .mcp_bridge import LrwMcpBridge
 from .state import (
+    _normalize_commands_relpath,
     calc_scripts_sha256,
     load_watch_state,
     parse_spec_header,
+    print_plugin_feedback_reminder,
+    record_plugin_feedback_if_flagged,
     resolve_server_doc_path,
     save_watch_state,
     terminate_local_pid,
@@ -37,6 +42,9 @@ from .state import (
 from .viz import run_visual_designer_workflow
 from .workflow import execute_workflow
 from .workflow_helpers import harvest_and_audit, poll_active_job_loop
+
+if TYPE_CHECKING:
+    import argparse
 
 
 def cmd_debate(args: argparse.Namespace) -> None:
@@ -57,12 +65,23 @@ def cmd_debate(args: argparse.Namespace) -> None:
     prev = prev.rstrip() + f"\n\n## [研究者回应/争辩 @ {now_iso()}]{tag}\n{args.message}\n"
     write_text_utf8_lf(debate_file, prev)
 
-    saved_tgt = watch.get("target") or {}
-    pref_doc = saved_tgt.get("server_doc") or (
-        "local" if saved_tgt.get("backend") == "local" else saved_tgt.get("workspace")
+    saved_tgt = dict(watch.get("target") or {})
+    cli_overrides: dict[str, Any] = {}
+    for k in (
+        "backend", "workspace", "server_doc", "work_subdir", "lrw_route",
+        "compute_node", "cpu", "mem", "time_limit", "partition", "queue",
+        "maxcpu", "maxnum", "nodes", "ntasks", "outdir", "commands_file",
+        "pbs_flavor", "jobname",
+    ):
+        val = getattr(args, k, None)
+        if val is not None and val != "auto":
+            cli_overrides[k] = val
+    merged_tgt = {**saved_tgt, **cli_overrides}
+    pref_doc = merged_tgt.get("server_doc") or (
+        "local" if merged_tgt.get("backend") == "local" else merged_tgt.get("workspace")
     )
     docs_text = build_architect_env_index(servers_dir, preferred_doc=str(pref_doc) if pref_doc else None)
-    hint_block = "\n".join(f"- {k.upper()}: {v}" for k, v in saved_tgt.items() if v) or "(按环境档案自动匹配)"
+    hint_block = "\n".join(f"- {k.upper()}: {v}" for k, v in merged_tgt.items() if v) or "(按环境档案自动匹配)"
 
     spec_file.unlink(missing_ok=True)
     debate_note = (
@@ -101,14 +120,22 @@ def cmd_debate(args: argparse.Namespace) -> None:
     if not spec_file.is_file() or not spec_file.read_text(encoding="utf-8-sig").strip():
         raise RuntimeError(f"架构师本轮未产出有效文本（未生成 {spec_file}），请重试 debate。")
     first = read_first_status_line(spec_file)
+    spec_text = spec_file.read_text(encoding="utf-8-sig")
+    probe_req = parse_need_env_probe(spec_text)
     if first.startswith(("STATUS: DEBATE", "NEED_DEBATE:", "NEED_HUMAN:")):
-        body = spec_file.read_text(encoding="utf-8-sig").strip()
+        body = spec_text.strip()
         spec_file.unlink(missing_ok=True)
         write_text_utf8_lf(debate_file, debate_file.read_text(encoding="utf-8-sig").rstrip() + f"\n\n## [架构师追问/反驳 @ {now_iso()}]\n{body}\n")
         watch["phase"] = "DEBATING"
         save_watch_state(task_dir, watch)
         print(f"\n================ 架构师继续争辩 ================\n{body}\n" + "=" * 48)
         print(f"你可以继续运行 `python daemon_runner.py debate {task_dir} -m \"...\"` 回应，或加 `--force-accept-risk` 备案后强制推进。")
+    elif probe_req:
+        spec_file.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"架构师在争辩后请求探测环境 NEED_ENV_PROBE (tools={probe_req[0]}, paths={probe_req[1]})；"
+            "已清理占位 01_spec.md。请先运行 `python daemon_runner.py probe-env`（远程请带 `--workspace <名称>`）更新环境档案后再继续 `debate`。"
+        )
     else:
         watch["phase"] = "SPEC_READY"
         save_watch_state(task_dir, watch)
@@ -300,7 +327,7 @@ def cmd_watch_array(args: argparse.Namespace) -> None:
     tdir.mkdir(parents=True, exist_ok=True)
     state_dir = tdir / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
-    prompts_dir = resolve_dir_default(args.prompts_dir, "agents")
+    prompts_dir = resolve_dir_default(args.prompts_dir, "prompts")
     servers_dir = resolve_dir_default(args.servers_dir, "servers")
     watch = load_watch_state(tdir)
     saved_target = dict(watch.get("target") or {})
@@ -323,13 +350,13 @@ def cmd_watch_array(args: argparse.Namespace) -> None:
     elif post_action == "audit" and not spec_file.is_file():
         raise RuntimeError("--post-action audit 需要任务目录中已存在 01_spec.md。")
 
-    ws_target = args.workspace or saved_target.get("workspace")
+    ws_target = getattr(args, "workspace", None) or saved_target.get("workspace")
     if not ws_target or str(ws_target).lower() == "local":
         raise RuntimeError("watch-array 必须通过 --workspace 指定远程 lrworkspace 工作区名称或 UUID。")
 
     spec_meta = parse_spec_header(spec_file) if spec_file.is_file() else {}
     rel_dir = str(
-        args.work_subdir
+        getattr(args, "work_subdir", None)
         or saved_target.get("work_subdir")
         or spec_meta.get("WORK_SUBDIR")
         or f"tasks/{tdir.name}"
@@ -343,13 +370,48 @@ def cmd_watch_array(args: argparse.Namespace) -> None:
     effective_target = dict(saved_target) if saved_target else {
         "backend": "lrw",
         "workspace": str(ws_target),
-        "server_doc": str(args.server_doc or spec_meta.get("SERVER_DOC") or ws_target),
+        "server_doc": str(getattr(args, "server_doc", None) or spec_meta.get("SERVER_DOC") or ws_target),
         "work_subdir": rel_dir,
         "lrw_route": str(spec_meta.get("LRW_ROUTE") or "submit").lower(),
         "compute_node": None,
         "commands_file": "commands.txt",
         "batch": {},
     }
+    effective_target["backend"] = "lrw"
+    effective_target["workspace"] = str(ws_target)
+    effective_target["work_subdir"] = rel_dir
+    if getattr(args, "server_doc", None):
+        effective_target["server_doc"] = str(args.server_doc)
+    elif not effective_target.get("server_doc"):
+        effective_target["server_doc"] = str(spec_meta.get("SERVER_DOC") or ws_target)
+    cli_route = getattr(args, "lrw_route", None)
+    if cli_route and cli_route != "auto":
+        effective_target["lrw_route"] = str(cli_route).lower()
+    elif not effective_target.get("lrw_route"):
+        effective_target["lrw_route"] = str(spec_meta.get("LRW_ROUTE") or "submit").lower()
+    if getattr(args, "compute_node", None):
+        effective_target["compute_node"] = str(args.compute_node)
+    if getattr(args, "commands_file", None):
+        effective_target["commands_file"] = _normalize_commands_relpath(args.commands_file)
+    batch = dict(effective_target.get("batch") or {})
+    for attr, bkey in (
+        ("cpu", "cpu"),
+        ("mem", "mem"),
+        ("time_limit", "time"),
+        ("partition", "partition"),
+        ("queue", "queue"),
+        ("maxcpu", "maxcpu"),
+        ("maxnum", "maxnum"),
+        ("nodes", "nodes"),
+        ("ntasks", "ntasks"),
+        ("outdir", "outdir"),
+        ("pbs_flavor", "pbs_flavor"),
+        ("jobname", "jobname"),
+    ):
+        val = getattr(args, attr, None)
+        if val is not None and val != "":
+            batch[bkey] = val
+    effective_target["batch"] = batch
     if post_action == "resume" and str(effective_target.get("lrw_route") or "").lower() == "array":
         raise RuntimeError(
             "安全拦截：当前任务目标路由仍为 LRW_ROUTE=array；"
@@ -391,8 +453,7 @@ def cmd_watch_array(args: argparse.Namespace) -> None:
         old_rec = watch.get("receipt")
         if old_rec and (old_rec.get("job_id") != job_id or old_rec.get("handle_type") != "scheduler_array"):
             watch.setdefault("previous_receipts", []).append(old_rec)
-        if not watch.get("target"):
-            watch["target"] = effective_target
+        watch["target"] = effective_target
         watch["receipt"] = receipt
         watch["phase"] = "RUNNING"
         save_watch_state(tdir, watch)
@@ -430,13 +491,23 @@ def cmd_watch_array(args: argparse.Namespace) -> None:
                 agy_bin=args.agy_bin,
                 agy_mode=args.agy_mode,
             )
+            audit_file = tdir / "02_audit_result.md"
+            if audit_file.is_file():
+                record_plugin_feedback_if_flagged(tdir, "result_auditor", read_text_utf8(audit_file, lossy=True))
             if verdict == "STATUS: PASS":
                 harvest_engineer_env_updates(scripts_dir, server_doc, effective_target, bridge, ws_info)
                 if getattr(args, "with_viz", False):
                     run_visual_designer_workflow(task_dir=tdir, args=args, bridge=bridge, ws_info=ws_info)
+                print_plugin_feedback_reminder(tdir)
                 return
-            watch["phase"] = "ESCALATED_DATA_ANOMALY" if verdict == "STATUS: ESCALATE_ARCHITECT" else "AUDIT_RETRY"
+            if verdict == "STATUS: ESCALATE_ARCHITECT":
+                watch["phase"] = "ESCALATED_DATA_ANOMALY"
+            elif verdict == "STATUS: RETRY_CODE":
+                watch["phase"] = "AUDIT_RETRY"
+            else:
+                watch["phase"] = "AUDIT_ERROR"
             save_watch_state(tdir, watch)
+            print_plugin_feedback_reminder(tdir)
             print(f"[异常] {tdir.name}: 阵列 {job_id} 验收结果={verdict}，请查看 02_audit_result.md", flush=True)
             sys.exit(1)
 

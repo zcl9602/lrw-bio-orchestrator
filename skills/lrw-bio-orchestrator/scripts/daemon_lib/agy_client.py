@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import difflib
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import threading
 import time
+from typing import TYPE_CHECKING, Any
 
 from .core import (
     IS_WINDOWS,
@@ -22,14 +24,22 @@ from .core import (
     utf8_child_env,
     write_text_utf8_lf,
 )
-from .state import get_saved_conversation_id, list_clean_script_files, record_conversation_id
+from .state import (
+    get_saved_conversation_id,
+    list_clean_script_files,
+    record_conversation_id,
+    save_watch_state,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def read_first_status_line(md_file: Path) -> str:
     if not md_file.is_file():
         return ""
     for ln in md_file.read_text(encoding="utf-8-sig").splitlines():
-        s = ln.strip().strip("`*")
+        s = ln.strip().lstrip("#>- ").strip().strip("`*")
         if s.startswith(("STATUS:", "NEED_HUMAN:", "NEED_DEBATE:", "NEED_ENV_PROBE")):
             return s
     return ""
@@ -44,6 +54,167 @@ def pack_files_for_single_turn_review(spec_file: Path, scripts_dir: Path) -> str
         )
         chunks.append(f"=== scripts/{rel} ===\n{numbered}")
     return "\n\n".join(chunks)
+
+
+def save_review_baseline(
+    state_dir: Path,
+    scripts_dir: Path,
+    *,
+    sha256: str,
+    attempt: int,
+    rev_round: int,
+) -> None:
+    """保存本轮代码审核的 scripts/ 文本快照，供后续返工增量复审计算 unified diff。"""
+    files_map: dict[str, str] = {}
+    for f in list_clean_script_files(scripts_dir):
+        rel = f.relative_to(scripts_dir).as_posix()
+        files_map[rel] = f.read_text(encoding="utf-8-sig")
+    payload = {
+        "sha256": sha256,
+        "attempt": attempt,
+        "rev_round": rev_round,
+        "files": files_map,
+    }
+    state_dir.mkdir(parents=True, exist_ok=True)
+    write_text_utf8_lf(state_dir / "review_baseline.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def load_review_baseline(state_dir: Path) -> dict[str, Any] | None:
+    """读取上次代码审核基线快照（损坏或缺失时返回 None，自动回退全量首审）。"""
+    bf = state_dir / "review_baseline.json"
+    if not bf.is_file():
+        return None
+    try:
+        data = json.loads(bf.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+    if isinstance(data, dict) and isinstance(data.get("files"), dict):
+        return data
+    return None
+
+
+def build_incremental_review_pack(
+    *,
+    spec_file: Path,
+    scripts_dir: Path,
+    baseline_files: dict[str, str],
+    prev_review_text: str,
+    smoke_context: str,
+    server_doc: Path,
+    target_backend: str,
+    attempt: int,
+    rev_round: int,
+) -> dict[str, Any]:
+    """
+    对比上次审核基线生成增量复审包（unified diff + 最新 smoke_test + 仅改动文件回退包）：
+    - 仅在有基线、未新增核心主入口脚本，且变更规模未超全量 35%（且 >=80 行）时启用增量复审；
+    - 返回 `use_incremental`、`changed_lines`、`delta_instruction`（会话复用）与 `fallback_instruction`（会话失效兜底）。
+    """
+    cur_files: dict[str, str] = {}
+    for f in list_clean_script_files(scripts_dir):
+        rel = f.relative_to(scripts_dir).as_posix()
+        cur_files[rel] = f.read_text(encoding="utf-8-sig")
+
+    unchanged: list[str] = []
+    modified: list[str] = []
+    added: list[str] = []
+    deleted: list[str] = []
+    diff_blocks: list[str] = []
+    added_blocks: list[str] = []
+    changed_full_blocks: list[str] = []
+    changed_lines = 0
+
+    all_keys = sorted(set(cur_files) | set(baseline_files))
+    for rel in all_keys:
+        in_cur = rel in cur_files
+        in_old = rel in baseline_files
+        if in_cur and not in_old:
+            added.append(rel)
+            lines = cur_files[rel].splitlines()
+            changed_lines += len(lines)
+            numbered = "\n".join(f"{idx:03d}: {ln}" for idx, ln in enumerate(lines, 1))
+            block = f"=== [新增文件] scripts/{rel} ===\n{numbered}"
+            added_blocks.append(block)
+            changed_full_blocks.append(block)
+        elif in_old and not in_cur:
+            deleted.append(rel)
+            changed_lines += len(baseline_files[rel].splitlines())
+        else:
+            old_txt = str(baseline_files[rel])
+            new_txt = cur_files[rel]
+            if old_txt == new_txt:
+                unchanged.append(rel)
+                continue
+            modified.append(rel)
+            udiff = list(
+                difflib.unified_diff(
+                    old_txt.splitlines(),
+                    new_txt.splitlines(),
+                    fromfile=f"prev/scripts/{rel}",
+                    tofile=f"curr/scripts/{rel}",
+                    n=3,
+                    lineterm="",
+                )
+            )
+            file_delta = sum(
+                1 for ln in udiff if (ln.startswith("+") and not ln.startswith("+++")) or (ln.startswith("-") and not ln.startswith("---"))
+            )
+            changed_lines += max(1, file_delta)
+            diff_blocks.append(f"=== [改动 DIFF] scripts/{rel} ({file_delta} changed lines) ===\n" + "\n".join(udiff))
+            numbered = "\n".join(f"{idx:03d}: {ln}" for idx, ln in enumerate(new_txt.splitlines(), 1))
+            changed_full_blocks.append(f"=== [改动文件全文] scripts/{rel} ===\n{numbered}")
+
+    total_cur_lines = sum(len(t.splitlines()) for t in cur_files.values())
+    core_entries = {"run.sh", "run.py", "run.ps1", "commands.txt"}
+    core_entry_added = any(os.path.basename(r) in core_entries for r in added)
+    major_rewrite = changed_lines >= 80 and total_cur_lines > 0 and (changed_lines / total_cur_lines) > 0.35
+    use_incremental = bool(baseline_files) and (not core_entry_added) and (not major_rewrite)
+
+    summary_lines = [
+        f"- 未改动文件 ({len(unchanged)}，无需重审): {', '.join(unchanged) if unchanged else '(无)'}",
+        f"- 修改文件 ({len(modified)}): {', '.join(modified) if modified else '(无)'}",
+        f"- 新增文件 ({len(added)}): {', '.join(added) if added else '(无)'}",
+        f"- 删除文件 ({len(deleted)}): {', '.join(deleted) if deleted else '(无)'}",
+    ]
+    change_body = "\n\n".join([*diff_blocks, *added_blocks]) or "(scripts/ 与上一轮审核基线内容完全一致，请重点结合最新 smoke_test 复核)"
+
+    delta_instruction = (
+        f"【增量复审 | attempt={attempt}, review_round={rev_round} | BACKEND={target_backend}】\n"
+        "请基于本会话已审过的代码基线，聚焦核验：\n"
+        "1. 上一轮 REJECTED 列出的每条问题是否已真正修到位；\n"
+        "2. 本次 diff 改动及上下游接口是否引入新的语法、坐标、吞错、并发竞态或路径红线问题；\n"
+        "3. 最新 smoke_test 记录是否通过且与改动一致。\n"
+        "首行仍必须严格输出 `STATUS: APPROVED` 或 `STATUS: REJECTED`。\n\n"
+        + "\n".join(summary_lines)
+        + f"\n\n=== 最新工程师 smoke_test 记录 (state/smoke_test.md) ===\n{smoke_context}\n\n"
+        + change_body
+        + f"\n\n锚点路径（仅在上下文被压缩或需核实完整上下文时回读）: spec={spec_file} | env={server_doc} | scripts={scripts_dir}"
+    )
+
+    prev_rev_block = prev_review_text.strip() or "(无上一轮审核文本)"
+    srv_txt = server_doc.read_text(encoding="utf-8-sig") if server_doc.is_file() else ""
+    fallback_instruction = (
+        f"【增量复审（独立回退会话） | attempt={attempt}, review_round={rev_round} | BACKEND={target_backend}】\n"
+        "以下提供 01_spec.md、上一轮审核意见、最新 smoke_test、本次 unified diff 及改动文件全文（未改动文件已在首轮通过且未变化，如需交叉核对可按路径自读）。\n"
+        "请重点核验上轮问题是否彻底修净、改动是否引入新红线，首行严格输出 `STATUS: APPROVED` 或 `STATUS: REJECTED`。\n\n"
+        + "\n".join(summary_lines)
+        + f"\n\n=== 上一轮审核意见 (state/review_code.md) ===\n{prev_rev_block}\n\n"
+        + f"=== 环境档案 ({server_doc.name}) ===\n{srv_txt}\n\n"
+        + f"=== 最新工程师 smoke_test 记录 (state/smoke_test.md) ===\n{smoke_context}\n\n"
+        + f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig')}\n\n"
+        + change_body
+        + ("\n\n" + "\n\n".join(changed_full_blocks) if changed_full_blocks else "")
+    )
+
+    return {
+        "use_incremental": use_incremental,
+        "changed_lines": changed_lines,
+        "total_cur_lines": total_cur_lines,
+        "changed_files": modified + added + deleted,
+        "unchanged_files": unchanged,
+        "delta_instruction": delta_instruction,
+        "fallback_instruction": fallback_instruction,
+    }
 
 
 def extract_fenced_files_fallback(stdout_text: str, task_dir: Path) -> int:
@@ -176,10 +347,13 @@ def _run_agy_stream_json_live(
     t_in.join(timeout=2)
     t_err.join(timeout=2)
 
-    if final_result is not None and isinstance(final_result.get("response"), str):
-        parsed_text = final_result["response"]
+    resp_val = final_result.get("response") if final_result is not None else None
+    if isinstance(resp_val, str) and resp_val.strip():
+        parsed_text = resp_val
     elif deltas:
         parsed_text = "".join(deltas)
+    elif isinstance(resp_val, str):
+        parsed_text = resp_val
     else:
         parsed_text = "\n".join(raw_fallback)
 
@@ -347,6 +521,11 @@ def run_agy_agent(
             new_cid = str((final_result or {}).get("conversation_id") or resume_cid or "").strip() or None
             if session_key and new_cid:
                 record_conversation_id(task_dir, watch, session_key, new_cid, resolved_model)
+            elif session_key and saved_cid and resume_cid is None and watch is not None:
+                convs = watch.get("conversations")
+                if isinstance(convs, dict) and session_key in convs:
+                    convs.pop(session_key, None)
+                    save_watch_state(task_dir, watch)
             break
         else:
             res = subprocess.run(
@@ -391,6 +570,11 @@ def run_agy_agent(
             if stdout_clean:
                 print(f"[{role} 输出]\n{stdout_clean}", flush=True)
             # 说明：纯文本 --print 模式不返回 JSON conversation_id，仅 stream-json 模式支持记录并续聊复用
+            if session_key and saved_cid and resume_cid is None and watch is not None:
+                convs = watch.get("conversations")
+                if isinstance(convs, dict) and session_key in convs:
+                    convs.pop(session_key, None)
+                    save_watch_state(task_dir, watch)
             print(
                 f"[Agent 完成] role={role} | model={resolved_model} | status=SUCCESS | "
                 f"time={time.monotonic() - t0:.1f}s | chars={len(stdout_clean)}",

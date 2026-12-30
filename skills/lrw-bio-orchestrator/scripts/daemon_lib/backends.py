@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from .core import (
     IS_WINDOWS,
@@ -24,7 +25,12 @@ from .state import (
     derive_default_jobname,
     is_local_pid_alive,
     list_clean_script_files,
+    load_watch_state,
+    save_watch_state,
 )
+
+if TYPE_CHECKING:
+    from .mcp_bridge import LrwMcpBridge
 
 
 def upload_scripts_tree(bridge: LrwMcpBridge, ws_id: str, rel_dir: str, scripts_dir: Path) -> None:
@@ -166,6 +172,7 @@ def launch_lrw_job(
     task_dir: Path,
     target: dict[str, Any],
     per_file_sha256: dict[str, str],
+    watch: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ws_id = str(ws_info["workspace_id"])
     rel_dir = target["work_subdir"].strip("/")
@@ -206,12 +213,15 @@ def launch_lrw_job(
         run_args["background"] = True
     else:
         run_args["force"] = "cluster"
+        node_mode = str(ws_info.get("node_execution_mode") or "")
         if batch:
             if route == "ssh":
                 raise RuntimeError("配置冲突: --lrw-route ssh 不能与调度器 batch 资源 (--cpu/--mem 等) 同时使用。")
+            if node_mode == "submit_only" and route == "auto":
+                run_args["execution_path"] = "submit"
             batch.setdefault("jobname", derive_default_jobname(task_dir, scheduler=ws_info.get("scheduler")))
             run_args["batch"] = batch
-        elif route == "submit":
+        elif route == "submit" or (node_mode == "submit_only" and route == "auto"):
             run_args["execution_path"] = "submit"
             run_args["batch"] = {"jobname": derive_default_jobname(task_dir, scheduler=ws_info.get("scheduler"))}
         elif route == "ssh":
@@ -238,12 +248,7 @@ def launch_lrw_job(
             "launched_at": now_iso(),
         }
     if task_id:
-        if res.get("status") == "unknown":
-            raise RuntimeError(
-                f"远端后台任务启动状态为 unknown (task_id={task_id})，为防止重复运行已停止自动重提。"
-                f"请用 `python daemon_runner.py status {task_dir}` 检查: {res.get('start_error', '')}"
-            )
-        return {
+        receipt = {
             "backend": "lrw",
             "handle_type": "ssh_task",
             "workspace_id": ws_id,
@@ -255,6 +260,16 @@ def launch_lrw_job(
             "execution_path": res.get("execution_path", "ssh"),
             "launched_at": now_iso(),
         }
+        if res.get("status") == "unknown":
+            w = watch if watch is not None else load_watch_state(task_dir)
+            w["receipt"] = receipt
+            w["phase"] = "UNKNOWN_NEEDS_CHECK"
+            save_watch_state(task_dir, w)
+            raise RuntimeError(
+                f"远端后台任务启动状态为 unknown (task_id={task_id})，为防止重复运行已停止自动重提。"
+                f"请用 `python daemon_runner.py status {task_dir}` 检查: {res.get('start_error', '')}"
+            )
+        return receipt
     raise RuntimeError(f"workspace_run 返回了未识别的结构: {json.dumps(res, ensure_ascii=False)}")
 
 

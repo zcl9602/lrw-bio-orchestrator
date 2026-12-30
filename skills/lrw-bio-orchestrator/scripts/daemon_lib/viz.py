@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import shutil
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from .agy_client import run_agy_agent
 from .backends import query_lrw_job_once
@@ -28,6 +30,7 @@ from .core import (
 )
 from .mcp_bridge import LrwMcpBridge
 from .state import (
+    _filter_batch_options,
     build_effective_target,
     derive_default_jobname,
     list_clean_script_files,
@@ -35,6 +38,9 @@ from .state import (
     parse_spec_header,
     resolve_server_doc_path,
 )
+
+if TYPE_CHECKING:
+    import argparse
 
 
 DEFAULT_CNS_PLAYBOOK_SEED = """# CNS 顶刊生信与演化生物学图表审美手册（本地持久自演进知识库）
@@ -225,9 +231,13 @@ def run_visual_designer_workflow(
             if vres.returncode != 0:
                 print(f"[美工绘图警告] 本地绘图脚本返回非零 ({vres.returncode}):\n{decode_bytes_safe(vres.stderr)[:800]}")
             else:
-                for fig in sorted((work_dir / "results" / "figures").glob("*")):
-                    if fig.is_file():
-                        shutil.copy2(fig, viz_notes_out.parent / fig.name)
+                fig_src_root = work_dir / "results" / "figures"
+                for fig in sorted(fig_src_root.rglob("*")):
+                    if fig.is_file() and fig.name != "._fig_manifest.txt":
+                        rel_fig = fig.relative_to(fig_src_root)
+                        dst_fig = viz_notes_out.parent / rel_fig
+                        dst_fig.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(fig, dst_fig)
                 print(f"[美工出图完成] 多方案图表与底层绘图数据已归档至: {viz_notes_out.parent}")
     else:
         own_bridge = False
@@ -239,7 +249,11 @@ def run_visual_designer_workflow(
                 ws_info = bridge.ensure_workspace_ready(target["workspace"], allow_login_popup=True)
             ws_id = str(ws_info["workspace_id"])
             rel_dir = target["work_subdir"].strip("/")
-            viz_files = [p for p in list_clean_script_files(scripts_dir) if p.name.startswith("viz_")]
+            viz_files = [
+                p for p in list_clean_script_files(scripts_dir)
+                if p.name.startswith("viz_")
+                or (p.suffix.lower() in (".py", ".r", ".pl", ".sh") and p.name not in ("run.sh", "run.py", "run.ps1"))
+            ]
             for vf in viz_files:
                 rel_vf = vf.relative_to(scripts_dir).as_posix()
                 bridge.call_tool("workspace_write_file", {
@@ -251,13 +265,13 @@ def run_visual_designer_workflow(
             if (scripts_dir / "viz_run.sh").is_file():
                 r_root = str(ws_info.get("remote_work_dir", "")).rstrip("/")
                 abs_rdir = f"{r_root}/{rel_dir}" if r_root else rel_dir
-                list_marker = "LRW_FIG_FILE:"
                 v_cmd = (
                     f"cd {shlex.quote(abs_rdir)} && mkdir -p results/figures logs && "
+                    f"rm -f results/figures/._fig_manifest.txt && "
                     f"export PYTHONUTF8=1 PYTHONIOENCODING=utf-8 && "
                     f"LC_ALL=C awk 'NR==1{{sub(/^\\357\\273\\277/,\"\")}} {{sub(/\\r$/,\"\"); print}}' scripts/viz_run.sh > scripts/._viz_lf.sh && "
                     f"bash scripts/._viz_lf.sh; vrc=$?; rm -f scripts/._viz_lf.sh; [ \"$vrc\" -eq 0 ] || exit \"$vrc\"; "
-                    f"find results/figures -maxdepth 2 -type f | sort | while IFS= read -r ff; do echo '{list_marker}'\"$ff\"; done"
+                    f"find results/figures -maxdepth 2 -type f ! -name '._fig_manifest.txt' | sort > results/figures/._fig_manifest.txt"
                 )
                 node_mode = str(ws_info.get("node_execution_mode") or "submit_only")
                 r_args: dict[str, Any] = {"workspace_id": ws_id, "command": v_cmd, "timeout_sec": 300}
@@ -267,16 +281,21 @@ def run_visual_designer_workflow(
                 elif node_mode == "submit_only":
                     r_args["force"] = "cluster"
                     r_args["execution_path"] = "submit"
-                    r_args["batch"] = {
+                    viz_batch: dict[str, Any] = {
                         "cpu": 1,
                         "jobname": derive_default_jobname(task_dir, scheduler=ws_info.get("scheduler"), prefix="viz_"),
                     }
+                    filtered_batch = _filter_batch_options(target.get("batch"))
+                    for bkey in ("partition", "queue", "pbs_flavor"):
+                        if filtered_batch.get(bkey):
+                            viz_batch[bkey] = filtered_batch[bkey]
+                    r_args["batch"] = viz_batch
                 else:
                     r_args["force"] = "cluster"
                     r_args["background"] = False
                 vres = bridge.call_tool("workspace_run", r_args)
-                vout = ""
                 v_rc = (vres.get("result") or {}).get("exit_code")
+                poll_aborted = False
                 if vres.get("job_id") or vres.get("task_id"):
                     rec: dict[str, Any] = (
                         {"backend": "lrw", "handle_type": "scheduler_job", "workspace_id": ws_id, "job_id": str(vres["job_id"])}
@@ -288,7 +307,6 @@ def run_visual_designer_workflow(
                         snap = query_lrw_job_once(bridge, rec, tail_lines=120)
                         if snap.get("done"):
                             v_rc = snap.get("exit_code")
-                            vout = str(snap.get("stdout_tail") or "")
                             if v_rc not in (0, None):
                                 print(f"[远程美工告警] 绘图任务退出码={v_rc}:\n{snap.get('stderr_tail', '')}")
                             break
@@ -296,36 +314,58 @@ def run_visual_designer_workflow(
                             unknowns += 1
                             if unknowns >= 3:
                                 print(f"[远程美工告警] 绘图任务连续 3 次状态 unknown，跳过自动拉回 ({rec})")
+                                poll_aborted = True
                                 break
                         else:
                             unknowns = 0
                         if waited >= 1800:
                             print(f"[远程美工告警] 绘图任务等待超时 (1800s)，跳过自动拉回 ({rec})")
+                            poll_aborted = True
                             break
                         time.sleep(15)
                         waited += 15
                 else:
-                    vout = str((vres.get("result") or {}).get("stdout") or "")
                     if v_rc not in (0, None):
                         print(f"[远程美工告警] 绘图脚本退出码={v_rc}:\n{(vres.get('result') or {}).get('stderr', '')[:800]}")
 
+                manifest_txt = ""
+                if not poll_aborted and v_rc in (0, None):
+                    try:
+                        mf_res = bridge.call_tool("workspace_read_file", {
+                            "workspace_id": ws_id,
+                            "root": "work",
+                            "relative_path": f"{rel_dir}/results/figures/._fig_manifest.txt",
+                            "timeout_sec": 120,
+                        })
+                        manifest_txt = str(mf_res.get("content") or "")
+                    except Exception as exc:
+                        print(f"[远程美工告警] 读取图表清单 ._fig_manifest.txt 失败: {exc}")
+
                 downloaded = 0
-                for ln in vout.splitlines():
-                    if ln.startswith(list_marker):
-                        fig_rel = ln[len(list_marker):].strip().replace("\\", "/")
-                        r_rel = f"{rel_dir}/{fig_rel}"
-                        sub_rel = fig_rel[len("results/figures/"):] if fig_rel.startswith("results/figures/") else Path(fig_rel).name
-                        local_dst = (viz_notes_out.parent / sub_rel).resolve()
-                        if viz_notes_out.parent.resolve() in local_dst.parents or local_dst.parent == viz_notes_out.parent.resolve():
-                            local_dst.parent.mkdir(parents=True, exist_ok=True)
+                for ln in manifest_txt.splitlines():
+                    fig_rel = ln.strip().replace("\\", "/")
+                    if not fig_rel or Path(fig_rel).name == "._fig_manifest.txt":
+                        continue
+                    r_rel = f"{rel_dir}/{fig_rel}"
+                    sub_rel = fig_rel[len("results/figures/"):] if fig_rel.startswith("results/figures/") else Path(fig_rel).name
+                    local_dst = (viz_notes_out.parent / sub_rel).resolve()
+                    if viz_notes_out.parent.resolve() in local_dst.parents or local_dst.parent == viz_notes_out.parent.resolve():
+                        local_dst.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_dst = local_dst.with_name(f".{local_dst.name}.{os.getpid()}.tmp")
+                        tmp_dst.unlink(missing_ok=True)
+                        try:
                             bridge.call_tool("workspace_download_file", {
                                 "workspace_id": ws_id,
                                 "root": "work",
                                 "relative_path": r_rel,
-                                "local_path": str(local_dst),
+                                "local_path": str(tmp_dst),
                                 "transport": "auto",
                             })
-                            downloaded += 1
+                            tmp_dst.replace(local_dst)
+                        except Exception:
+                            tmp_dst.unlink(missing_ok=True)
+                            raise
+                        downloaded += 1
                 if downloaded:
                     print(f"[远程美工出图并回传完成] 已拉回 {downloaded} 个文件至本地: {viz_notes_out.parent}")
                 else:

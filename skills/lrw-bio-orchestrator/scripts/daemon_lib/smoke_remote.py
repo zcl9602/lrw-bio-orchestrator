@@ -6,11 +6,16 @@ import json
 import re
 import shlex
 import time
+from typing import TYPE_CHECKING, Any
 
 from .backends import query_lrw_job_once, upload_scripts_tree
 from .core import now_iso, write_text_utf8_lf
 from .gates import build_remote_smoke_entry_sh
 from .state import _filter_batch_options, denoise_log_text, derive_default_jobname
+
+if TYPE_CHECKING:
+    from pathlib import Path
+    from .mcp_bridge import LrwMcpBridge
 
 
 def _upload_smoke_tree(bridge: LrwMcpBridge, ws_id: str, rel_dir: str, smoke_dir: Path, max_file_bytes: int = 5 * 1024 * 1024) -> int:
@@ -107,7 +112,7 @@ def run_remote_smoke_test(
         elif unit == "M" and num > 16384:
             smoke_mem = "16G"
         else:
-            smoke_mem = raw_mem
+            smoke_mem = f"{num}{unit}"
     else:
         smoke_mem = "8G"
 
@@ -140,6 +145,14 @@ def run_remote_smoke_test(
             else:
                 unknowns = 0
             if waited >= max_wait_sec:
+                if rec.get("handle_type") == "scheduler_job" and rec.get("job_id"):
+                    try:
+                        bridge.call_tool(
+                            "workspace_slurm_cancel",
+                            {"workspace_id": ws_id, "job_id": str(rec["job_id"])},
+                        )
+                    except Exception as cancel_exc:
+                        print(f"[警告] smoke_test 超时取消作业 {rec['job_id']} 失败: {cancel_exc}", flush=True)
                 raise RuntimeError(f"远端 smoke_test {label} 等待超过 {max_wait_sec}s 仍未结束，请先检查队列状态。")
             time.sleep(poll_sec)
             waited += poll_sec
@@ -201,18 +214,18 @@ def run_remote_smoke_test(
         rc, out_txt, err_txt, exec_where = _run_submit_fallback()
     else:
         try:
-            res = bridge.call_tool(
-                "workspace_run",
-                {
-                    "workspace_id": ws_id,
-                    "working_dir": rel_dir,
-                    "command": safe_cmd,
-                    "force": "cluster",
-                    "execution_path": "ssh",
-                    "background": False,
-                    "timeout_sec": 300,
-                },
-            )
+            ssh_args: dict[str, Any] = {
+                "workspace_id": ws_id,
+                "working_dir": rel_dir,
+                "command": safe_cmd,
+                "force": "cluster",
+                "execution_path": "ssh",
+                "background": False,
+                "timeout_sec": 300,
+            }
+            if target.get("compute_node"):
+                ssh_args["compute_node"] = str(target["compute_node"])
+            res = bridge.call_tool("workspace_run", ssh_args)
             result_obj = res.get("result") or {}
             if result_obj.get("exit_code") is not None:
                 rc = int(result_obj["exit_code"])

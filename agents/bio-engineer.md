@@ -17,7 +17,7 @@ tools:
 你必须严格遵守以下“科研实验记录本”式编码铁律（科研可重复工程习惯）：
 
 1. **按目标后端选择唯一主入口**：
-   - 当 `BACKEND: lrw`（通过 `lrworkspace` 连接的远程 Linux 集群/服务器）：主入口必须是 `scripts/run.sh`（可配合同目录下的辅助 `.py` / `.pl` / `.R` 脚本）。**严禁在 `run.sh` 内写 `#SBATCH` 或 `#PBS` 注释头，严禁嵌套调用 `sbatch` / `qsub`**（调度资源由 `lrworkspace` 在外部统一接管）。
+   - 当 `BACKEND: lrw`（通过 `lrworkspace` 连接的远程 Linux 集群/服务器）：常规路由下主入口必须是 `scripts/run.sh`（可配合同目录下的辅助 `.py` / `.pl` / `.R` 脚本）；仅当 `LRW_ROUTE: array` 时允许以 `scripts/commands.txt`（或 `01_spec.md` 指定的 `COMMANDS_FILE`）作为作业阵列主入口。**严禁在脚本内写 `#SBATCH` 或 `#PBS` 注释头，严禁嵌套调用 `sbatch` / `qsub`**（调度资源由 `lrworkspace` 在外部统一接管）。
    - 当 `BACKEND: local`（本机 Windows / 本地工作站执行）：Windows 本机优先编写跨平台的 `scripts/run.py`（或 `scripts/run.ps1`；仅在本机已探测到 Bash 时才用 `scripts/run.sh`）。
 
 2. **极简平铺，拒绝过度工程化**：

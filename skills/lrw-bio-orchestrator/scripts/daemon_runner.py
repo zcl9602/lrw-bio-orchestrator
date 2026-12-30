@@ -25,6 +25,7 @@ from pathlib import Path
 import argparse
 import os
 import sys
+from typing import Any
 
 # 确保从任意工作目录直接运行脚本时都能导入同级 daemon_lib/
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
@@ -56,18 +57,21 @@ from daemon_lib.viz import cmd_learn_viz, run_visual_designer_workflow
 from daemon_lib.workflow import execute_workflow
 
 
-def add_common_flags(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--mcp-bin", default=None, help="显式指定 lrworkspace-mcp 可执行文件路径")
-    p.add_argument("--agy-bin", default=os.environ.get("AGY_BIN", "agy"), help="显式指定 agy CLI 命令 (默认 agy)")
-    p.add_argument("--agy-mode", choices=["stdin", "arg"], default="stdin", help="提示词传递方式 (默认 stdin 防命令行超长)")
-    p.add_argument("--prompts-dir", default=None, help="Agent 定义目录 (默认自动定位 .agent/agents)")
-    p.add_argument("--servers-dir", default=None, help="环境档案目录 (默认自动定位 servers/)")
-    p.add_argument("--architect-model", default=MODEL_ARCHITECT, help=f"架构师模型 (默认 {MODEL_ARCHITECT})")
-    p.add_argument("--engineer-model", default=MODEL_ENGINEER_BASE, help=f"生信工程师模型 (默认 {MODEL_ENGINEER_BASE}，固定 xhigh)")
-    p.add_argument("--reviewer-model", default=MODEL_CODE_REVIEWER, help=f"代码审核员模型 (默认 {MODEL_CODE_REVIEWER}，与工程师跨底座异构)")
-    p.add_argument("--auditor-model", default=MODEL_RESULT_AUDITOR, help=f"结果审核员模型 (默认 {MODEL_RESULT_AUDITOR})")
-    p.add_argument("--viz-model", default=MODEL_VISUAL_DESIGNER, help=f"CNS 美工模型 (默认 {MODEL_VISUAL_DESIGNER} ExHigh)")
-    p.add_argument("--allow-carbon-rescue", action="store_true", help="允许在最后一轮死锁时启用一次 Carbon High 特种救援（默认关闭以省额度与提速）")
+def add_common_flags(p: argparse.ArgumentParser, suppress_defaults: bool = False) -> None:
+    def _d(val: Any) -> Any:
+        return argparse.SUPPRESS if suppress_defaults else val
+
+    p.add_argument("--mcp-bin", default=_d(None), help="显式指定 lrworkspace-mcp 可执行文件路径")
+    p.add_argument("--agy-bin", default=_d(os.environ.get("AGY_BIN", "agy")), help="显式指定 agy CLI 命令 (默认 agy)")
+    p.add_argument("--agy-mode", choices=["stdin", "arg"], default=_d("stdin"), help="提示词传递方式 (默认 stdin 防命令行超长)")
+    p.add_argument("--prompts-dir", default=_d(None), help="Agent 定义目录 (默认自动定位 .agent/agents)")
+    p.add_argument("--servers-dir", default=_d(None), help="环境档案目录 (默认自动定位 servers/)")
+    p.add_argument("--architect-model", default=_d(MODEL_ARCHITECT), help=f"架构师模型 (默认 {MODEL_ARCHITECT})")
+    p.add_argument("--engineer-model", default=_d(MODEL_ENGINEER_BASE), help=f"生信工程师模型 (默认 {MODEL_ENGINEER_BASE}，固定 xhigh)")
+    p.add_argument("--reviewer-model", default=_d(MODEL_CODE_REVIEWER), help=f"代码审核员模型 (默认 {MODEL_CODE_REVIEWER}，与工程师跨底座异构)")
+    p.add_argument("--auditor-model", default=_d(MODEL_RESULT_AUDITOR), help=f"结果审核员模型 (默认 {MODEL_RESULT_AUDITOR})")
+    p.add_argument("--viz-model", default=_d(MODEL_VISUAL_DESIGNER), help=f"CNS 美工模型 (默认 {MODEL_VISUAL_DESIGNER} ExHigh)")
+    p.add_argument("--allow-carbon-rescue", action="store_true", default=_d(False), help="允许在最后一轮死锁时启用一次 Carbon High 特种救援（默认关闭以省额度与提速）")
 
 
 def add_execution_override_flags(p: argparse.ArgumentParser) -> None:
@@ -113,20 +117,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="subcmd")
 
     p_ws = sub.add_parser("workspaces", help="列出本机执行环境与所有已注册 lrworkspace 远程工作区状态")
-    add_common_flags(p_ws)
+    add_common_flags(p_ws, suppress_defaults=True)
 
     p_run = sub.add_parser("run", help="启动任务闭环（支持显式指定 --backend local|lrw 及路由/资源选项）")
-    add_common_flags(p_run)
+    add_common_flags(p_run, suppress_defaults=True)
     p_run.add_argument("task_dir", help="任务目录路径（内含 00_request.md 或手写 01_spec.md）")
     add_execution_override_flags(p_run)
 
     p_res = sub.add_parser("resume", help="从 state/job_watch.json 断点续跑（接管已提交任务监控、探针验收或重修）")
-    add_common_flags(p_res)
+    add_common_flags(p_res, suppress_defaults=True)
     p_res.add_argument("task_dir", help="任务目录路径")
     add_execution_override_flags(p_res)
 
     p_st = sub.add_parser("status", help="查看单个任务实时状态与日志尾部，或汇总扫描全部任务")
-    add_common_flags(p_st)
+    add_common_flags(p_st, suppress_defaults=True)
     p_st.add_argument("task_dir", nargs="?", default=None, help="单个任务目录路径（省略则汇总扫描 --tasks-root）")
     p_st.add_argument("--all", action="store_true", help="汇总列出 --tasks-root 下所有任务状态")
     p_st.add_argument("--tasks-root", default="./tasks", help="批量扫描时的任务父目录 (默认 ./tasks)")
@@ -135,11 +139,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--json", action="store_true", help="以 JSON 格式输出状态")
 
     p_can = sub.add_parser("cancel", help="终止本地后台进程组或取消远程 Slurm/PBS 排队作业（含作业阵列）")
-    add_common_flags(p_can)
+    add_common_flags(p_can, suppress_defaults=True)
     p_can.add_argument("task_dir", help="任务目录路径")
 
     p_wa = sub.add_parser("watch-array", help="附着监控已通过 workspace_submit 提交的 Slurm/PBS 作业阵列（零额度守护直至完成并可选续跑/终审）")
-    add_common_flags(p_wa)
+    add_common_flags(p_wa, suppress_defaults=True)
     p_wa.add_argument("task_dir", help="任务目录路径（将记录阵列句柄与完成状态至 state/job_watch.json）")
     p_wa.add_argument("--job-id", required=True, help="workspace_submit 返回的 Slurm/PBS 作业 ID")
     p_wa.add_argument("--run-dir", default=None, help="可选：workspace_submit 返回的 run_relative（如 ._lrworkspace_jobs/run.xxx）")
@@ -156,14 +160,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     add_execution_override_flags(p_wa)
 
     p_pe = sub.add_parser("probe-env", help="自动上机探测并更新 servers/*.md 集群/本地环境档案（日常 run 时也会自动触发）")
-    add_common_flags(p_pe)
+    add_common_flags(p_pe, suppress_defaults=True)
     p_pe.add_argument("--backend", choices=["local", "lrw"], default="lrw", help="探测目标: lrw 或 local")
     p_pe.add_argument("--workspace", default=None, help="远程 lrworkspace 工作区名称或 UUID")
     p_pe.add_argument("--tools", default="", help="额外重点探测的软件名（逗号分隔，如 codeml,mcscanx）")
     p_pe.add_argument("--paths", default="", help="额外重点探测的数据目录路径（逗号分隔）")
 
     p_deb = sub.add_parser("debate", help="回应或反驳架构师的立项质疑，支持多轮学术争辩直至达成共识或签署风险放行")
-    add_common_flags(p_deb)
+    add_common_flags(p_deb, suppress_defaults=True)
     p_deb.add_argument("task_dir", help="处于 DEBATING / NEED_HUMAN 状态的任务目录")
     p_deb.add_argument("-m", "--message", required=True, help="你的学术反驳、解释或补充信息")
     p_deb.add_argument("--force-accept-risk", action="store_true", help="明确知晓架构师指出的缺陷，要求在 01_spec.md 备案异议后强制立项")
@@ -171,12 +175,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     add_execution_override_flags(p_deb)
 
     p_viz = sub.add_parser("viz", help="对已完成任务唤醒 CNS 美工 Agent 生成 2~3 套顶刊候选展示方案，并将审美理解归档本地")
-    add_common_flags(p_viz)
+    add_common_flags(p_viz, suppress_defaults=True)
     p_viz.add_argument("task_dir", help="已完成结果产出的任务目录")
     p_viz.add_argument("-f", "--feedback", default="", help="你的审美要求或改图指令（不仅用于本次重绘，还会永久更新进本地审美手册）")
 
     p_lv = sub.add_parser("learn-viz", help="喂入 CNS 顶刊参考文章/脚本或你的审美偏好，让美工 Agent 学习并永久更新本地审美知识库")
-    add_common_flags(p_lv)
+    add_common_flags(p_lv, suppress_defaults=True)
     p_lv.add_argument("-f", "--feedback", default="", help="希望美工永久记住的配色、版式、图形偏好或禁忌规则")
     p_lv.add_argument("-r", "--ref-file", default=None, help="供拆解学习的 CNS 顶刊参考笔记、绘图代码或文件路径")
     p_lv.add_argument("-t", "--topic", default="", help="本次学习的图表主题或数据类型说明")

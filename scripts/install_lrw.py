@@ -53,10 +53,14 @@ def _detect_release_asset(version: str) -> tuple[str, str]:
     return asset, f"https://github.com/{LRW_REPO}/releases/download/v{version}/{asset}"
 
 
-def _check_existing() -> list[tuple[str, str, str]]:
+def _check_existing(bin_dir: Path | None = None) -> list[tuple[str, str, str]]:
     found: list[tuple[str, str, str]] = []
     for name in ("lrworkspace-mcp", "lrworkspace", "rw"):
         path = shutil.which(name)
+        if not path and bin_dir is not None:
+            cand_bin = bin_dir / f"{name}{EXE_EXT}"
+            if cand_bin.is_file():
+                path = str(cand_bin)
         if not path:
             cand = Path.home() / ".local" / "bin" / f"{name}{EXE_EXT}"
             if cand.is_file():
@@ -64,12 +68,54 @@ def _check_existing() -> list[tuple[str, str, str]]:
         if not path:
             continue
         try:
-            res = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=10)
+            res = subprocess.run(
+                [path, "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
             ver = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr) else f"exit={res.returncode}"
         except Exception as exc:
             ver = f"error={exc}"
         found.append((name, path, ver))
     return found
+
+
+def _write_stream_atomic(src: object, dst: Path, executable: bool = False) -> None:
+    tmp_dst = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp_dst, "wb") as out:
+            shutil.copyfileobj(src, out)  # type: ignore[arg-type]
+        if executable and not IS_WINDOWS:
+            os.chmod(tmp_dst, 0o755)
+        os.replace(tmp_dst, dst)
+    except PermissionError as exc:
+        tmp_dst.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"写入 {dst} 失败（可能该程序正在运行被占用），请先关闭/停用对应 MCP 进程后重试 --force。"
+        ) from exc
+    except Exception:
+        tmp_dst.unlink(missing_ok=True)
+        raise
+
+
+def _copy_file_atomic(src: Path, dst: Path, executable: bool = False) -> None:
+    tmp_dst = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    try:
+        shutil.copy2(src, tmp_dst)
+        if executable and not IS_WINDOWS:
+            os.chmod(tmp_dst, 0o755)
+        os.replace(tmp_dst, dst)
+    except PermissionError as exc:
+        tmp_dst.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"写入 {dst} 失败（可能该程序正在运行被占用），请先关闭/停用对应 MCP 进程后重试 --force。"
+        ) from exc
+    except Exception:
+        tmp_dst.unlink(missing_ok=True)
+        raise
 
 
 def _download_file(url: str, dst: Path) -> None:
@@ -107,11 +153,8 @@ def _install_from_release(bin_dir: Path, version: str) -> None:
                     fname = Path(info.filename).name
                     if fname in wanted:
                         dst = bin_dir / fname
-                        try:
-                            with zf.open(info) as src, open(dst, "wb") as out:
-                                shutil.copyfileobj(src, out)
-                        except PermissionError as exc:
-                            raise RuntimeError(f"写入 {dst} 失败（可能该程序正在运行被占用），请先关闭/停用对应 MCP 进程后重试 --force。") from exc
+                        with zf.open(info) as src:
+                            _write_stream_atomic(src, dst)
                         installed.add(fname)
                         print(f"[installed] {dst}")
         else:
@@ -125,10 +168,8 @@ def _install_from_release(bin_dir: Path, version: str) -> None:
                         if src is None:
                             continue
                         dst = bin_dir / fname
-                        with src, open(dst, "wb") as out:
-                            shutil.copyfileobj(src, out)
-                        if not IS_WINDOWS:
-                            os.chmod(dst, 0o755)
+                        with src:
+                            _write_stream_atomic(src, dst, executable=True)
                         installed.add(fname)
                         print(f"[installed] {dst}")
 
@@ -177,9 +218,7 @@ def _build_from_source(bin_dir: Path, init_submodule: bool) -> None:
     for src, dst in copies:
         if not src.is_file():
             raise RuntimeError(f"编译产物缺失: {src}")
-        shutil.copy2(src, dst)
-        if not IS_WINDOWS:
-            os.chmod(dst, 0o755)
+        _copy_file_atomic(src, dst, executable=True)
         print(f"[installed] {dst}")
 
 
@@ -193,13 +232,14 @@ def main() -> None:
     p.add_argument("--force", action="store_true", help="Reinstall even if lrworkspace-mcp is already present.")
     args = p.parse_args()
 
-    existing = _check_existing()
+    bin_dir = _target_bin_dir(args.bin_dir)
+    existing = _check_existing(bin_dir)
     if existing:
         print("=== Detected lrworkspace binaries ===")
         for name, path, ver in existing:
             print(f"  {name:<16} {ver:<28} ({path})")
     else:
-        print("=== No lrworkspace binaries detected in PATH or ~/.local/bin ===")
+        print(f"=== No lrworkspace binaries detected in PATH, {bin_dir}, or ~/.local/bin ===")
 
     if args.check:
         sys.exit(0 if any(n == "lrworkspace-mcp" for n, _, _ in existing) else 1)
@@ -208,8 +248,6 @@ def main() -> None:
     if has_mcp and not args.force:
         print("lrworkspace-mcp is already installed. Pass --force to reinstall.")
         return
-
-    bin_dir = _target_bin_dir(args.bin_dir)
     if args.from_source:
         _build_from_source(bin_dir, init_submodule=args.init_submodule)
     else:

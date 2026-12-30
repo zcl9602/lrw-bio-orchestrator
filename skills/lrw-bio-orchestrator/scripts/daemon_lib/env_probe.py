@@ -9,8 +9,12 @@ import shlex
 import shutil
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from .core import IS_WINDOWS, now_iso, write_text_utf8_lf
+
+if TYPE_CHECKING:
+    from .mcp_bridge import LrwMcpBridge
 
 
 DEFAULT_BIO_TOOLS = [
@@ -279,6 +283,34 @@ def auto_probe_local_environment(
     print(f"[环境自维护] 已自动探测更新本地环境档案: {doc_path.name} (已核实软件 {len(found_bins)} 项)")
 
 
+def _parse_workspace_env_snapshot(env_snap: dict[str, Any], found_bins: dict[str, str]) -> int:
+    """解析 workspace_env 返回的 programs / runtimes（兼容旧版 tools / binaries 字段）"""
+    parsed = 0
+    for item in env_snap.get("programs") or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        path = str(item.get("path") or "").strip()
+        if name and path.startswith("/"):
+            found_bins[name] = path
+            parsed += 1
+    for item in env_snap.get("runtimes") or []:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "").strip()
+        kind = item.get("kind")
+        if path.startswith("/"):
+            bin_name = Path(path).name or (kind.lower() if isinstance(kind, str) else "")
+            if bin_name:
+                found_bins[bin_name] = path
+                parsed += 1
+    for k, v in (env_snap.get("tools") or env_snap.get("binaries") or {}).items():
+        if isinstance(v, str) and v.startswith("/"):
+            found_bins[str(k)] = v
+            parsed += 1
+    return parsed
+
+
 def auto_probe_lrw_environment(
     bridge: LrwMcpBridge,
     ws_info: dict[str, Any],
@@ -371,13 +403,19 @@ done
     absent_paths: list[str] = []
 
     probe_stdout = ""
+    env_probe_ok = False
+    run_probe_ok = False
     if node_mode == "submit_only":
         # submit_only 集群禁止直连计算节点 SSH，直接用轻量 workspace_env 快照避免制造必然失败的 RPC 报错
         try:
             env_snap = bridge.call_tool("workspace_env", {"workspace_id": ws_id})
-            for k, v in (env_snap.get("tools") or env_snap.get("binaries") or {}).items():
-                if isinstance(v, str) and v.startswith("/"):
-                    found_bins[k] = v
+            if isinstance(env_snap, dict):
+                _parse_workspace_env_snapshot(env_snap, found_bins)
+                env_probe_ok = True
+                if extra_tools:
+                    for t in extra_tools:
+                        if t not in found_bins:
+                            absent_bins.append(t)
         except Exception:
             pass
     else:
@@ -395,14 +433,21 @@ done
                 run_args["force"] = "cluster"
                 run_args["execution_path"] = "ssh"
             res = bridge.call_tool("workspace_run", run_args)
-            probe_stdout = str((res.get("result") or {}).get("stdout") or "")
+            result_obj = res.get("result") or {}
+            probe_stdout = str(result_obj.get("stdout") or "")
+            if probe_stdout or result_obj.get("exit_code") == 0:
+                run_probe_ok = True
         except Exception:
             # 若所有计算节点均繁忙不可直连，降级调用登录节点轻量 workspace_env 快照获取 PATH 工具
             try:
                 env_snap = bridge.call_tool("workspace_env", {"workspace_id": ws_id})
-                for k, v in (env_snap.get("tools") or env_snap.get("binaries") or {}).items():
-                    if isinstance(v, str) and v.startswith("/"):
-                        found_bins[k] = v
+                if isinstance(env_snap, dict):
+                    _parse_workspace_env_snapshot(env_snap, found_bins)
+                    env_probe_ok = True
+                    if extra_tools:
+                        for t in extra_tools:
+                            if t not in found_bins:
+                                absent_bins.append(t)
             except Exception:
                 pass
 
@@ -421,12 +466,15 @@ done
             if extra_paths and p_str in extra_paths:
                 absent_paths.append(p_str)
 
-    header = "\n".join([
+    header_lines = [
         f"# Server Profile: {ws_name} (由守护进程通过 lrworkspace 自动探测维护，无需人工编辑)",
         "- BACKEND: lrw",
         f"- LRW_WORKSPACE: {ws_name}",
         f"- LRW_WORKSPACE_ID: {ws_id}",
-        f"- AUTO_PROBED_AT: {now_iso()}",
+    ]
+    if env_probe_ok or run_probe_ok or len(found_bins) > 1:
+        header_lines.append(f"- AUTO_PROBED_AT: {now_iso()}")
+    header_lines.extend([
         f"- REMOTE_HOST: {ws_info.get('remote_host')}",
         f"- NODE_EXECUTION_MODE: {node_mode}",
         f"- SCHEDULER: {scheduler}",
@@ -435,6 +483,7 @@ done
         f"- MAX_MEM_GB_PER_NODE: {max_mem_gb}",
         f"- REMOTE_WORK_ROOT: {work_root}",
     ])
+    header = "\n".join(header_lines)
     _merge_probed_section_into_doc(doc_path, header, found_bins, absent_bins, found_paths, absent_paths)
     print(f"[环境自维护] 已自动探测更新远程集群档案: {doc_path.name} (已核实软件 {len(found_bins)} 项)")
 
@@ -448,20 +497,43 @@ def harvest_engineer_env_updates(
 ) -> None:
     """运行成功后，扫描 scripts/ 顶部新构建且实测可用的软件路径（如项目内新建的 pixi 环境），自动沉淀进服务器档案"""
     entry_candidates = [scripts_dir / "run.sh", scripts_dir / "run.py"]
-    discovered: list[str] = []
+    discovered_bins: dict[str, str] = {}
     doc_text = server_doc.read_text(encoding="utf-8-sig") if server_doc.is_file() else ""
+    backend = str(target.get("backend") or "local")
     for ep in entry_candidates:
         if not ep.is_file():
             continue
         top_25 = "\n".join(ep.read_text(encoding="utf-8-sig").splitlines()[:25])
         for m in re.finditer(r"^\s*([A-Z][A-Z0-9_]*)\s*=\s*[\"']([^\"'$\n]+)[\"']", top_25, re.M):
             var_name, raw_path = m.group(1), m.group(2).strip()
-            if var_name.endswith(("_BIN", "_EXEC")) and (raw_path.startswith("/") or re.match(r"^[A-Za-z]:[/\\]", raw_path)) and raw_path not in doc_text:
-                tool_guess = Path(raw_path).name
-                discovered.append(tool_guess)
-    if not discovered:
+            if not var_name.endswith(("_BIN", "_EXEC")) or raw_path in doc_text:
+                continue
+            if backend == "lrw":
+                if raw_path.startswith("/"):
+                    tool_guess = Path(raw_path).name
+                    if tool_guess:
+                        discovered_bins[tool_guess] = raw_path
+            else:
+                if (raw_path.startswith("/") or re.match(r"^[A-Za-z]:[/\\]", raw_path)) and (
+                    Path(raw_path).is_file() or shutil.which(raw_path)
+                ):
+                    tool_guess = Path(raw_path).name
+                    if tool_guess:
+                        discovered_bins[tool_guess] = raw_path
+    if not discovered_bins:
         return
-    if target["backend"] == "local":
-        auto_probe_local_environment(server_doc, extra_tools=discovered)
-    elif bridge is not None and ws_info is not None:
-        auto_probe_lrw_environment(bridge, ws_info, server_doc, extra_tools=discovered)
+    header_block = ""
+    if server_doc.is_file():
+        if "\n## " in doc_text:
+            header_block = doc_text.split("\n## ", 1)[0].strip()
+        elif not doc_text.lstrip().startswith("## "):
+            header_block = doc_text.strip()
+    if not server_doc.is_file() or not header_block.strip():
+        extra_tools = sorted(discovered_bins.keys())
+        if backend == "local":
+            auto_probe_local_environment(server_doc, extra_tools=extra_tools)
+        elif bridge is not None and ws_info is not None:
+            auto_probe_lrw_environment(bridge, ws_info, server_doc, extra_tools=extra_tools)
+        return
+    _merge_probed_section_into_doc(server_doc, header_block, discovered_bins, [], [], [])
+    print(f"[环境自维护] 已直接沉淀工程师实测路径 {len(discovered_bins)} 项至: {server_doc.name}")

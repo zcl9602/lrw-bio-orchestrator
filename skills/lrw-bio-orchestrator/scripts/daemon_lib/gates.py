@@ -5,12 +5,15 @@ from __future__ import annotations
 import ast
 import collections
 import gzip
+import io
 import re
 import shlex
 import shutil
 import statistics
 import subprocess
+import tokenize
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from .agy_client import read_first_status_line
 from .core import decode_bytes_safe, find_real_bash, read_text_utf8, write_text_utf8_lf
@@ -25,15 +28,44 @@ def find_local_entry_script(scripts_dir: Path) -> tuple[str, Path] | None:
     return None
 
 
+def _collect_python_docstring_spans(tree: ast.AST) -> list[tuple[tuple[int, int], tuple[int, int]]]:
+    spans: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                val = first.value
+                if val.end_lineno is not None and val.end_col_offset is not None:
+                    spans.append(((val.lineno, val.col_offset), (val.end_lineno, val.end_col_offset)))
+    return spans
+
+
+def _has_empty_except_handler(tree: ast.AST) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler) and node.body:
+            if all(
+                isinstance(st, ast.Pass)
+                or (isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and st.value.value is Ellipsis)
+                for st in node.body
+            ):
+                return True
+    return False
+
+
 def _strip_comments_for_scan(suffix: str, text: str) -> str:
-    """扫描禁用模式前剥离注释行（以及 Python 字符串/文档注释），避免注释文字触发误杀。"""
+    """扫描禁用模式前剥离注释行（Python 仅剥离注释与 docstring，保留普通字符串以防嵌套违禁命令）。"""
     if suffix == ".py":
+        doc_spans: list[tuple[tuple[int, int], tuple[int, int]]] = []
         try:
-            import io
-            import tokenize
+            doc_spans = _collect_python_docstring_spans(ast.parse(text))
+        except SyntaxError:
+            doc_spans = []
+        try:
             out: list[str] = []
             for tok in tokenize.generate_tokens(io.StringIO(text).readline):
-                if tok.type in (tokenize.COMMENT, tokenize.STRING):
+                if tok.type == tokenize.COMMENT:
+                    continue
+                if tok.type == tokenize.STRING and any(s <= tok.start and tok.end <= e for s, e in doc_spans):
                     continue
                 out.append(tok.string)
                 if tok.type in (tokenize.NEWLINE, tokenize.NL):
@@ -126,9 +158,7 @@ def zero_token_pre_gate(
         (r"\bconda\s+activate\b", "严禁使用 conda activate，请直接引用环境档案中的软件二进制绝对路径"),
         (r"\|\|\s*true\b", "检测到 '|| true' 强行吞报错"),
         (r"2>\s*/dev/null", "检测到 '2>/dev/null' 屏蔽错误流"),
-        (r"except\s*(?:Exception|BaseException)?\s*:\s*pass\b", "检测到 'except: pass' 吞掉异常"),
         (r"\b(argparse|optparse)\b", "分析脚本严禁使用 argparse/optparse 包装，请将参数大写变量平铺在开头前 25 行"),
-        (r"\bTODO\b", "代码中仍留有未完成的 TODO 占位符"),
     ]
     if backend == "lrw":
         banned_patterns.extend([
@@ -137,13 +167,41 @@ def zero_token_pre_gate(
         ])
 
     for f in files:
-        text = _strip_comments_for_scan(f.suffix.lower(), f.read_text(encoding="utf-8-sig"))
+        raw_text = f.read_text(encoding="utf-8-sig")
+        if re.search(r"\bTODO\b", raw_text):
+            errors.append(f"{f.name}: 代码中仍留有未完成的 TODO 占位符")
+        py_parsed = False
+        if f.suffix.lower() == ".py":
+            try:
+                py_tree = ast.parse(raw_text, filename=f.name)
+                py_parsed = True
+                if _has_empty_except_handler(py_tree):
+                    errors.append(f"{f.name}: 检测到空 except 块（仅含 pass 或 ...）吞掉异常")
+            except SyntaxError:
+                py_parsed = False
+        scan_text = _strip_comments_for_scan(f.suffix.lower(), raw_text)
         for pat, msg in banned_patterns:
-            if re.search(pat, text, flags=re.M):
+            if re.search(pat, scan_text, flags=re.M):
                 errors.append(f"{f.name}: {msg}")
+        if not py_parsed and re.search(r"except\s*(?:Exception|BaseException)?\s*:\s*pass\b", scan_text, flags=re.M):
+            errors.append(f"{f.name}: 检测到 'except: pass' 吞掉异常")
 
     # 4. 顶部前 25 行大写路径变量白名单与本地真实存在性校验（命令清单 array_cmds 跳过）
-    allowed_doc_text = server_doc.read_text(encoding="utf-8-sig") if server_doc.is_file() else ""
+    verified_paths: set[str] = set()
+    if server_doc.is_file():
+        for raw_ln in server_doc.read_text(encoding="utf-8-sig").splitlines():
+            s = raw_ln.strip()
+            if not s or s.startswith("#") or "[PROBED_NOT_FOUND" in s:
+                continue
+            body = s.lstrip("-*").strip()
+            if body.startswith("/") or re.match(r"^[A-Za-z]:[/\\]", body):
+                verified_paths.add(body)
+            elif ":" in body:
+                _, val = body.split(":", 1)
+                val = val.strip().strip("`")
+                if val.startswith("/") or re.match(r"^[A-Za-z]:[/\\]", val):
+                    verified_paths.add(val)
+
     top_25 = "\n".join(entry_lines[:25]) if entry_kind != "array_cmds" else ""
     var_pattern = re.compile(r"^\s*\$?([A-Z][A-Z0-9_]*)\s*=\s*[\"']([^\"'$\n]+)[\"']", re.M)
     for m in var_pattern.finditer(top_25):
@@ -151,12 +209,16 @@ def zero_token_pre_gate(
         is_bin = var_name.endswith(("_BIN", "_EXEC"))
         is_input = var_name.endswith(("_IN", "_REF", "_FA", "_FASTA", "_GFF", "_GTF", "_BAM", "_VCF", "_FQ", "_TSV", "_CSV"))
         is_self_managed_env = ("/.pixi/" in raw_path or "/.venv/" in raw_path or "pixi-envs/" in raw_path)
-        exact_path_present = bool(re.search(rf"(?<![\w./\\-]){re.escape(raw_path)}(?![\w./\\-])", allowed_doc_text))
-        if is_bin and allowed_doc_text and (not exact_path_present) and not is_self_managed_env:
-            errors.append(
-                f"软件路径 {var_name}='{raw_path}' 未在环境档案 {server_doc.name} 中登记；"
-                "严禁猜测路径，若需独立安装请使用已登记的 pixi 在工作区内创建 .pixi 环境"
-            )
+        if is_bin:
+            if backend == "lrw" and not raw_path.startswith("/"):
+                errors.append(
+                    f"远程 lrw 模式下软件路径 {var_name}='{raw_path}' 必须是以 '/' 开头的绝对路径"
+                )
+            elif server_doc.is_file() and (raw_path not in verified_paths) and not is_self_managed_env:
+                errors.append(
+                    f"软件路径 {var_name}='{raw_path}' 未在环境档案 {server_doc.name} 中登记；"
+                    "严禁猜测路径，若需独立安装请使用已登记的 pixi 在工作区内创建 .pixi 环境"
+                )
         if backend == "local" and (is_bin or is_input):
             p = Path(raw_path)
             if is_bin and not p.is_file() and not shutil.which(raw_path):
@@ -260,6 +322,7 @@ case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
         ;;
 esac
 
+trap 'rm -f "$TASK_ROOT/smoke_test/._run_smoke_lf.sh"' EXIT
 LC_ALL=C awk 'NR==1{sub(/^\357\273\277/,"")} {sub(/\r$/,""); print}' "$TASK_ROOT/smoke_test/run_smoke.sh" > "$TASK_ROOT/smoke_test/._run_smoke_lf.sh"
 bash -n "$TASK_ROOT/smoke_test/._run_smoke_lf.sh" || exit 78
 bash "$TASK_ROOT/smoke_test/._run_smoke_lf.sh"
@@ -391,6 +454,7 @@ __SHA_BLOCK__
 fi
 
 # 2. 计算节点实地语法与路径预检（写入 scripts/._run_lf.sh 以保持 BASH_SOURCE[0] 仍指向 scripts/，结束后清理）
+trap 'rm -f "$TASK_ROOT/scripts/._run_lf.sh"' EXIT
 LC_ALL=C awk 'NR==1{sub(/^\357\273\277/,"")} {sub(/\r$/,""); print}' "$TASK_ROOT/scripts/run.sh" > "$TASK_ROOT/scripts/._run_lf.sh"
 bash -n "$TASK_ROOT/scripts/._run_lf.sh" || { rm -f "$TASK_ROOT/scripts/._run_lf.sh"; exit 78; }
 __CHECKS_BLOCK__
@@ -407,12 +471,12 @@ if [ -s "$TASK_ROOT/logs/run.err" ]; then tail -n 120 "$TASK_ROOT/logs/run.err" 
 if [ "$run_rc" -eq 0 ]; then
 {
     echo "=== 1. 目录文件清单与大小 ==="
-    find "$TASK_ROOT" -maxdepth 3 -not -path '*/.*' -not -path "$TASK_ROOT/logs*" -exec ls -lh {} + 2>/dev/null | head -n 120
+    find "$TASK_ROOT" -maxdepth 3 -not -path '*/.*' -not -path "$TASK_ROOT/logs*" -not -path "$TASK_ROOT/smoke_test*" -exec ls -lh {} + 2>/dev/null | head -n 120
 
     echo ""
     echo "=== 2. 压缩文件完整性校验 (.gz) ==="
     gz_file_list="$TASK_ROOT/logs/._gz_list.tmp"
-    find "$TASK_ROOT" -maxdepth 3 -type f -name "*.gz" -not -path '*/.*' 2>/dev/null | sort > "$gz_file_list"
+    find "$TASK_ROOT" -maxdepth 3 -type f -name "*.gz" -not -path '*/.*' -not -path "$TASK_ROOT/smoke_test*" 2>/dev/null | sort > "$gz_file_list"
     if [ ! -s "$gz_file_list" ]; then
         echo "(无 .gz 文件)"
     else
@@ -433,7 +497,7 @@ if [ "$run_rc" -eq 0 ]; then
     echo "=== 3. 结果表行数分布与离群抽样 ==="
     for ext in tsv csv txt bed vcf gff gff3 gtf; do
         flist="$TASK_ROOT/logs/._files_${ext}.tmp"
-        find "$TASK_ROOT" -maxdepth 3 -type f -name "*.$ext" -not -path '*/.*' -not -path "$TASK_ROOT/logs*" -not -path "$TASK_ROOT/scripts*" 2>/dev/null | sort > "$flist"
+        find "$TASK_ROOT" -maxdepth 3 -type f -name "*.$ext" -not -path '*/.*' -not -path "$TASK_ROOT/logs*" -not -path "$TASK_ROOT/scripts*" -not -path "$TASK_ROOT/smoke_test*" 2>/dev/null | sort > "$flist"
         total=$(wc -l < "$flist" | tr -d ' ')
         if [ "${total:-0}" -eq 0 ]; then
             rm -f "$flist"

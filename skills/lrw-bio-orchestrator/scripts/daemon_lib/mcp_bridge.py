@@ -5,11 +5,17 @@ from __future__ import annotations
 import collections
 import json
 import os
+import queue
 import subprocess
 import threading
 import time
+from typing import TYPE_CHECKING, Any
 
 from .core import discover_lrw_mcp_config
+
+
+WAITING_LOGIN_STATUSES = {"pending", "running", "awaiting_user", "connecting", "in_progress", None}
+TERMINAL_LOGIN_FAILURES = {"failed", "cancelled", "canceled", "expired", "error", "logged_out"}
 
 
 class LrwMcpBridge:
@@ -25,6 +31,7 @@ class LrwMcpBridge:
         self.mcp_bin = resolved
         merged_env = {**os.environ, **extra_env}
         self._stderr_ring: collections.deque[str] = collections.deque(maxlen=80)
+        self._stdout_queue: queue.Queue[str | None] = queue.Queue()
         self.proc = subprocess.Popen(
             [self.mcp_bin],
             stdin=subprocess.PIPE,
@@ -38,6 +45,8 @@ class LrwMcpBridge:
         )
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
+        self._stdout_thread = threading.Thread(target=self._drain_stdout, daemon=True)
+        self._stdout_thread.start()
         self._req_id = 0
         self._rpc(
             "initialize",
@@ -54,6 +63,14 @@ class LrwMcpBridge:
         for line in self.proc.stderr:
             self._stderr_ring.append(line.rstrip("\r\n"))
 
+    def _drain_stdout(self) -> None:
+        try:
+            if self.proc.stdout:
+                for line in self.proc.stdout:
+                    self._stdout_queue.put(line)
+        finally:
+            self._stdout_queue.put(None)
+
     def close(self) -> None:
         if self.proc.poll() is None:
             try:
@@ -62,6 +79,11 @@ class LrwMcpBridge:
                 self.proc.wait(timeout=3)
             except Exception:
                 self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=3)
+                except Exception:
+                    self.proc.kill()
+                    self.proc.wait(timeout=2)
 
     def __enter__(self) -> "LrwMcpBridge":
         return self
@@ -69,7 +91,7 @@ class LrwMcpBridge:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
-    def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _rpc(self, method: str, params: dict[str, Any], read_timeout_sec: float | None = None) -> dict[str, Any]:
         self._req_id += 1
         req_id = self._req_id
         payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
@@ -82,14 +104,31 @@ class LrwMcpBridge:
             raise RuntimeError(f"lrworkspace-mcp 管道已断开:\n{err_tail}") from exc
 
         while True:
-            line = self.proc.stdout.readline()
-            if not line:
+            try:
+                line = (
+                    self._stdout_queue.get(timeout=read_timeout_sec)
+                    if read_timeout_sec is not None
+                    else self._stdout_queue.get()
+                )
+            except queue.Empty as exc:
+                err_tail = "\n".join(self._stderr_ring)
+                raise TimeoutError(
+                    f"lrworkspace-mcp 读取响应超时 ({read_timeout_sec}s) [{method}]:\n{err_tail}"
+                ) from exc
+            if line is None:
                 err_tail = "\n".join(self._stderr_ring)
                 raise RuntimeError(f"lrworkspace-mcp 进程意外退出 (code={self.proc.poll()}):\n{err_tail}")
             line = line.strip()
             if not line:
                 continue
-            msg = json.loads(line)
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                self._stderr_ring.append(f"[non-json stdout] {line[:200]}")
+                continue
+            if not isinstance(msg, dict):
+                self._stderr_ring.append(f"[non-dict stdout] {line[:200]}")
+                continue
             if msg.get("id") == req_id:
                 if "error" in msg and msg["error"] is not None:
                     raise RuntimeError(f"MCP 错误 [{method}]: {json.dumps(msg['error'], ensure_ascii=False)}")
@@ -104,9 +143,12 @@ class LrwMcpBridge:
         if not content:
             return {}
         try:
-            return json.loads(text)
+            parsed = json.loads(text)
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"MCP 工具返回了非 JSON 文本 [{name}]: {text[:500]}") from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeError(f"MCP 工具返回了非 JSON 对象 [{name}]: {text[:500]}")
+        return parsed
 
     def list_workspaces_detailed(self) -> list[dict[str, Any]]:
         disc = self.call_tool("workspace_discover", {})
@@ -168,6 +210,6 @@ class LrwMcpBridge:
                     print("[私密登录] 认证成功，当前守护进程内自动复用该会话。")
                     target["authentication_ready"] = True
                     break
-                if status not in ("pending", "running", "awaiting_user", "in_progress", None):
+                if status in TERMINAL_LOGIN_FAILURES or status not in WAITING_LOGIN_STATUSES:
                     raise RuntimeError(f"本机私密登录未完成: {json.dumps(st, ensure_ascii=False)}")
         return target
