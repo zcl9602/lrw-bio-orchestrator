@@ -21,6 +21,7 @@ from .state import (
     _filter_batch_options,
     _normalize_commands_relpath,
     denoise_log_text,
+    derive_default_jobname,
     is_local_pid_alive,
     list_clean_script_files,
 )
@@ -201,11 +202,13 @@ def launch_lrw_job(
     else:
         run_args["force"] = "cluster"
         if batch:
-            run_args["batch"] = batch
             if route == "ssh":
                 raise RuntimeError("配置冲突: --lrw-route ssh 不能与调度器 batch 资源 (--cpu/--mem 等) 同时使用。")
+            batch.setdefault("jobname", derive_default_jobname(task_dir, scheduler=ws_info.get("scheduler")))
+            run_args["batch"] = batch
         elif route == "submit":
             run_args["execution_path"] = "submit"
+            run_args["batch"] = {"jobname": derive_default_jobname(task_dir, scheduler=ws_info.get("scheduler"))}
         elif route == "ssh":
             run_args["execution_path"] = "ssh"
             run_args["background"] = True
@@ -287,10 +290,7 @@ def launch_lrw_array_job(
 
     # 2. 构建符合 workspace_submit schema 的 batch 参数并正式提交
     batch = _filter_batch_options(target.get("batch"))
-    if not batch:
-        batch = {"jobname": re.sub(r"[^A-Za-z0-9_.-]+", "_", task_dir.name)[:40] or "lrw_array"}
-    elif not batch.get("jobname"):
-        batch["jobname"] = re.sub(r"[^A-Za-z0-9_.-]+", "_", task_dir.name)[:40] or "lrw_array"
+    batch.setdefault("jobname", derive_default_jobname(task_dir, scheduler=ws_info.get("scheduler")))
 
     submit_args: dict[str, Any] = {
         "workspace_id": ws_id,

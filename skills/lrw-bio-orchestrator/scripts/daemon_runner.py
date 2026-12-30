@@ -10,7 +10,7 @@
 2. 状态持久化与随时查看：所有阶段、PID / task_id / job_id 实时落盘到 state/job_watch.json。
    - 支持 `workspaces` 查看本机与 lrworkspace 注册工作区就绪状态；
    - 支持 `status [task_dir]` 或 `status --all` 随时非阻塞查看任务进度、节点、故障分类签名与日志尾部；
-   - 支持 `--detach-after-submit` 提交后立即退出终端，后续通过 `resume <task_dir>` 无缝续跑探针验收与归档；
+   - 默认提交后保持零 Token 后台持续轮询直至结束并自动验收归档；仅人类想手动关终端时才显式传 `--detach-after-submit`（后续用 `resume <task_dir>` 接管）；
    - 支持 `cancel <task_dir>` 终止正在排队的调度作业或后台进程。
 3. 省额度与高可靠防偷懒闭环：
    - 4 个 AGY 推理角色完全不挂载远程 MCP（零工具 Schema 税、不掉登录态）；
@@ -95,8 +95,8 @@ def add_execution_override_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--outdir", default=None, help="workspace_submit 远端相对输出父目录 (默认 ._lrworkspace_jobs)")
     p.add_argument("--commands-file", default=None, help="array 模式下位于 scripts/ 内的命令清单文件名 (默认 commands.txt)")
     p.add_argument("--pbs-flavor", choices=["pbs-pro", "torque"], default=None, help="显式指定 PBS 方言 (pbs-pro 或 torque)")
-    p.add_argument("--jobname", default=None, help="显式指定调度作业名")
-    p.add_argument("--detach-after-submit", action="store_true", help="提交后台任务后立即退出不挂机等待，后续用 status 查看、resume 续跑")
+    p.add_argument("--jobname", default=None, help="显式指定调度作业名（默认从任务目录名派生，Slurm<=48/PBS<=15 字符且字母开头）")
+    p.add_argument("--detach-after-submit", action="store_true", help="仅限手动关终端场景：提交后立即退出不挂机监控（默认不传，保持零 Token 持续监控并自动验收归档）")
     p.add_argument("--refresh-env", action="store_true", help="强制重新自动探测并更新目标服务器/本地环境档案")
     p.add_argument("--with-viz", action="store_true", help="结果审核 PASS 后自动唤醒 CNS 美工 Agent 生成多方案图表并沉淀审美记录")
     p.add_argument("--dry-run", action="store_true", help="仅走完立项->写码->零额度预检->异构代码审核->哈希上锁，不实际启动运行")

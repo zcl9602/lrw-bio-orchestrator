@@ -61,8 +61,8 @@ python $runner workspaces
 # 仅在架构师要求 NEED_ENV_PROBE 时补探环境
 python $runner probe-env --backend lrw --workspace <工作区名> --tools codeml,mcscanx
 
-# 已有架构师定稿的 01_spec.md 时，跳过重复立项直接跑执行闭环
-python $runner run <任务目录> --skip-architect --backend lrw --workspace <工作区名> --detach-after-submit
+# 已有架构师定稿的 01_spec.md 时，跳过重复立项直接跑执行闭环（默认持续零 Token 后台监控并自动验收归档，勿加 --detach-after-submit）
+python $runner run <任务目录> --skip-architect --backend lrw --workspace <工作区名>
 python $runner run <任务目录> --skip-architect -i --with-viz
 
 # 若完全交给脚本托管立项与多轮争辩（不先建对话内 subagent）
@@ -73,7 +73,7 @@ python $runner debate <任务目录> -m "反驳依据或补充实验背景" --au
 python $runner status <任务目录> --tail 40
 python $runner resume <任务目录> --with-viz
 python $runner cancel <任务目录>
-python $runner watch-array <任务目录> --workspace <工作区名> --job-id <JOB_ID> --run-dir ._lrworkspace_jobs/run.<ID> --post-action resume --detach-after-submit
+python $runner watch-array <任务目录> --workspace <工作区名> --job-id <JOB_ID> --run-dir ._lrworkspace_jobs/run.<ID> --post-action resume
 python $runner run <任务目录> --skip-architect --backend lrw --workspace <工作区名> --lrw-route array --cpu 24 --mem 140G --maxcpu 192
 
 # 单独唤醒 CNS 美工出多方案图 / 更新审美手册（visual-memory/ 由脚本自动读写）

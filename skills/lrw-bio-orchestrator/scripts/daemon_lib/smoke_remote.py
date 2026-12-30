@@ -10,7 +10,7 @@ import time
 from .backends import query_lrw_job_once
 from .core import now_iso, write_text_utf8_lf
 from .gates import build_remote_smoke_entry_sh
-from .state import _filter_batch_options, denoise_log_text, list_clean_script_files
+from .state import _filter_batch_options, denoise_log_text, derive_default_jobname, list_clean_script_files
 
 
 def _upload_smoke_tree(bridge: LrwMcpBridge, ws_id: str, rel_dir: str, smoke_dir: Path, max_file_bytes: int = 5 * 1024 * 1024) -> int:
@@ -125,7 +125,7 @@ def run_remote_smoke_test(
     smoke_batch: dict[str, Any] = {
         "cpu": min(4, max(1, int(base_batch.get("cpu") or 1))),
         "mem": smoke_mem,
-        "jobname": f"smoke_{re.sub(r'[^A-Za-z0-9_.-]+', '_', task_dir.name)[:24] or 'task'}",
+        "jobname": derive_default_jobname(task_dir, scheduler=ws_info.get("scheduler"), prefix="smk_"),
     }
     for k in ("partition", "queue", "pbs_flavor"):
         if base_batch.get(k):

@@ -73,14 +73,14 @@ runner="skills/lrw-bio-orchestrator/scripts/daemon_runner.py"
 # 检查本地与远程工作区
 python "$runner" workspaces
 
-# 已有 01_spec.md 时交由守护闭环执行
-python "$runner" run <task_dir> --skip-architect --backend lrw --workspace <ws_name> --detach-after-submit
+# 已有 01_spec.md 时交由守护闭环执行（默认持续零 Token 监控直至验收归档；仅手动关终端时才加 --detach-after-submit）
+python "$runner" run <task_dir> --skip-architect --backend lrw --workspace <ws_name>
 
 # 原生提交 workspace_submit 并行作业阵列
 python "$runner" run <task_dir> --skip-architect --backend lrw --workspace <ws_name> --lrw-route array --cpu 24 --mem 140G --maxcpu 192
 
 # 附着监控已提交的 Slurm/PBS 作业阵列
-python "$runner" watch-array <task_dir> --workspace <ws_name> --job-id <JOB_ID> --run-dir ._lrworkspace_jobs/run.<ID> --post-action resume --detach-after-submit
+python "$runner" watch-array <task_dir> --workspace <ws_name> --job-id <JOB_ID> --run-dir ._lrworkspace_jobs/run.<ID> --post-action resume
 
 # 断点续跑（自动把 03_escalation.md / 审码意见 / 错误日志喂回工程师）
 python "$runner" resume <task_dir> --skip-architect

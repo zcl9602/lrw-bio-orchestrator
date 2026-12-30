@@ -607,10 +607,12 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
 
             if getattr(args, "detach_after_submit", False):
                 hid = receipt.get("job_id") or receipt.get("task_id") or receipt.get("pid")
+                jname = ((receipt.get("batch") or {}).get("options") or {}).get("jobname") or "-"
                 print(
-                    f"[后台已提交并脱离终端] backend={target['backend']} | handle={hid}\n"
+                    f"[后台已提交并脱离终端（显式传入 --detach-after-submit，本机不留监控进程）] "
+                    f"backend={target['backend']} | handle={hid} | jobname={jname}\n"
                     f"  - 查看实时状态与日志: python daemon_runner.py status {task_dir}\n"
-                    f"  - 跑完后继续验收归档: python daemon_runner.py resume {task_dir}"
+                    f"  - 附着持续监控并在跑完后自动验收归档（不加 --detach-after-submit）: python daemon_runner.py resume {task_dir}"
                 )
                 return
 

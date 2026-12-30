@@ -254,6 +254,9 @@ def parse_spec_header(spec_file: Path) -> dict[str, str]:
         "BATCH_NODES",
         "BATCH_NTASKS",
         "BATCH_OUTDIR",
+        "BATCH_JOBNAME",
+        "JOBNAME",
+        "JOB_NAME",
         "COMMANDS_FILE",
         "PBS_FLAVOR",
     }
@@ -345,7 +348,7 @@ def build_effective_target(
         ("queue", ("BATCH_QUEUE",), "queue"),
         ("outdir", ("BATCH_OUTDIR",), "outdir"),
         ("pbs_flavor", ("PBS_FLAVOR",), "pbs_flavor"),
-        ("jobname", (), "jobname"),
+        ("jobname", ("BATCH_JOBNAME", "JOBNAME", "JOB_NAME"), "jobname"),
     ]:
         b_val = pick(b_cli, b_spec, None)
         if b_val:
@@ -361,6 +364,24 @@ def build_effective_target(
         "commands_file": _normalize_commands_relpath(pick("commands_file", ("COMMANDS_FILE",), "commands.txt")),
         "batch": batch,
     }
+
+
+def derive_default_jobname(task_dir: Path, scheduler: str | None = None, prefix: str = "") -> str:
+    """从任务目录名派生可读且符合 Slurm/PBS 校验的默认作业名（避免回落为无意义的 'job'）。"""
+    raw = re.sub(r"^\d{8}[_-]+", "", task_dir.name) or task_dir.name
+    clean = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("_.-")
+    if prefix:
+        clean = f"{prefix}{clean}" if clean else prefix.rstrip("_.-")
+    if not clean:
+        clean = "lrw_task"
+    if not (clean[0].isascii() and clean[0].isalpha()):
+        clean = f"t_{clean}"
+    sched = str(scheduler or "").lower()
+    max_len = 15 if ("pbs" in sched or "torque" in sched) else 48
+    out = clean[:max_len].rstrip("_.-")
+    if not out or not (out[0].isascii() and out[0].isalpha()):
+        return "lrw_task"[:max_len]
+    return out
 
 
 def resolve_server_doc_path(servers_dir: Path, server_doc_spec: str, backend: str) -> Path:

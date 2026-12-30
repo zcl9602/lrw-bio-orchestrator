@@ -18,7 +18,7 @@ python "<plugin_dir>/skills/lrw-bio-orchestrator/scripts/daemon_runner.py" works
 
 # 启动任务（加 --with-viz 在结果验收 PASS 后自动唤醒 CNS 美工出多套候选图；加 -i 可交互选路由并当场与架构师争辩）
 python "<plugin_dir>/skills/lrw-bio-orchestrator/scripts/daemon_runner.py" run <任务目录> -i --with-viz
-python "<plugin_dir>/skills/lrw-bio-orchestrator/scripts/daemon_runner.py" run <任务目录> --backend lrw --workspace <工作区名> --detach-after-submit
+python "<plugin_dir>/skills/lrw-bio-orchestrator/scripts/daemon_runner.py" run <任务目录> --backend lrw --workspace <工作区名>
 
 # 与架构师讨论或争辩（若架构师认为你的辩解仍违背统计/演化硬逻辑会继续据理争辩；确需强推可加 --force-accept-risk 备案后立项）
 python "<plugin_dir>/skills/lrw-bio-orchestrator/scripts/daemon_runner.py" debate <任务目录> -m "你的反驳依据或补充实验背景" --auto-continue
