@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="LRW Bio Orchestrator">
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Subtle outer hexagon frame (approx 10% margin) -->
+    <polygon points="64,14 107,39 107,89 64,114 21,89 21,39" stroke="#2B7A78" stroke-width="5" opacity="0.9"/>
+    <!-- Minimal DNA helix strands -->
+    <path d="M44,34 C44,50 84,50 84,64 C84,78 44,78 44,94" stroke="#3AAFA9" stroke-width="5"/>
+    <path d="M84,34 C84,50 44,50 44,64 C44,78 84,78 84,94" stroke="#4F46E5" stroke-width="5"/>
+    <!-- Base-pair rungs -->
+    <line x1="48" y1="42" x2="80" y2="42" stroke="#64748B" stroke-width="3"/>
+    <line x1="50" y1="64" x2="78" y2="64" stroke="#64748B" stroke-width="3"/>
+    <line x1="48" y1="86" x2="80" y2="86" stroke="#64748B" stroke-width="3"/>
+  </g>
+  <!-- 5 heterogeneous agent nodes -->
+  <circle cx="64" cy="14" r="7" fill="#4F46E5"/>
+  <circle cx="107" cy="39" r="6" fill="#3AAFA9"/>
+  <circle cx="107" cy="89" r="6" fill="#4F46E5"/>
+  <circle cx="64" cy="114" r="6" fill="#3AAFA9"/>
+  <circle cx="21" cy="64" r="6" fill="#2B7A78"/>
+</svg>

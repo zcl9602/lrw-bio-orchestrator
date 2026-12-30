@@ -1,0 +1,11 @@
+# Server Profile: local (Template - auto-maintained by daemon_runner.py)
+- BACKEND: local
+- OS: Linux / macOS / Windows
+- PYTHON_BIN: /path/to/python3
+- MAX_CPUS_PER_NODE: 8
+- MAX_MEM_GB_PER_NODE: 32
+- WORK_ROOT: /path/to/local/workspace
+
+## Verified Tools
+- bash: /bin/bash
+- python3: /path/to/python3

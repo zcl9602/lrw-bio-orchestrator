@@ -1,0 +1,4 @@
+interface:
+  display_name: "lrw_bio_orchestrator"
+  short_description: "本地与 lrworkspace 远程双后端生信多异构 Agent 零 Token 守护编排与状态监控"
+  default_prompt: "Use $lrw-bio-orchestrator to plan, audit, execute, or check the status of this bioinformatics task locally or via lrworkspace."

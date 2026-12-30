@@ -1,0 +1,3 @@
+[submodule "lrworkspace"]
+	path = lrworkspace
+	url = https://github.com/zcl9602/lrworkspace.git

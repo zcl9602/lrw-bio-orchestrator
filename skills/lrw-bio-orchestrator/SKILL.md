@@ -1,0 +1,82 @@
+---
+name: lrw-bio-orchestrator
+description: >-
+  仅在用户明确要启动、续跑、查看、取消、争辩（debate）或出图（viz/learn-viz）`lrw-bio-orchestrator` 多 Agent 生信守护编排闭环时触发。单纯用 `lrworkspace` MCP 查目录、读 manifest/日志、看 Slurm/PBS 状态或做临时 QC 审计时不要触发本技能。
+---
+
+# lrw-bio-orchestrator
+
+通过零 Token 守护脚本 `scripts/daemon_runner.py` 串联本插件 `agents/` 下的 **5 个异构角色**（`bio-architect`、`bio-engineer`、`bio-code-reviewer`、`bio-result-auditor`、`bio-visual-designer`），编排本地 (`local`) 与远程 `lrworkspace-mcp` (`lrw`) 双后端生信任务。
+
+## 硬性上下文约束（防误读浪费额度）
+
+- 主对话**禁止读取**：`scripts/daemon_runner.py` 源码、`references/USAGE.md`、`visual-memory/*`，以及除 `bio-architect.md` 外的其他角色 `.md`（它们由守护脚本在独立子进程里自动加载）。
+- **严禁主对话绕过闭环亲自干活**：一旦进入 `lrw-bio-orchestrator` 任务，主对话**禁止**直接手改业务脚本 `scripts/*`、直接调 `workspace_write_file` 上传业务脚本、或绕开 `daemon_runner.py` 直接调 `workspace_submit` / `workspace_run` 提交计算作业与设短定时器轮询。无论遇到熔断（`ESCALATED_STATIC_REVIEW` / `EXEC_FAILED` / `AUDIT_RETRY` / `CIRCUIT_BROKEN`）还是发现运行太慢需要优化加速，**一律走完整闭环**：架构师判断（纯工程问题免打扰用户直接出 `03_escalation.md` 或修订意见）→ `daemon_runner.py resume <任务目录> --skip-architect`（自动喂给工程师改码 → 实际环境极小数据 `smoke_test` → 异构审码 → 哈希锁 → 守护提交与零额度监控 → 终审归档）；并行作业阵列走 `--lrw-route array` 或 `watch-array`。
+- 仅在用户主动启动新任务、需要先创建架构师 subagent 时，读取一次本插件目录下的 `agents/bio-architect.md`（相对本 `SKILL.md` 为 `../../agents/bio-architect.md`）作为系统提示词。
+- 查集群目录、读文件、看日志等零散操作直接走 `lrworkspace` MCP，不要进本技能流程。
+- `helium` 模型默认固定 **`xhigh`**，不使用 `high` 档位。
+
+## 进度汇报与等待规则（子代理主动推摘要，主界面免轮询）
+
+- **每个子代理主动发摘要**：凡是作为对话内 subagent 运行且持有 `send_message` 工具的角色，在对外沟通、传递信息或阶段交接时，都要给主对话发 1～3 行简短摘要（正常：`[摘要] <角色> → <下一步>: <关键状态>`；异常/质疑/阻断/失败：`[异常] <角色>: <问题与证据>`）。
+- **主界面只处理异常**：收到正常 `[摘要]` **无需处理**（不调用额外工具、不做二次核验、不复述展开，继续被动等待即可）；**只有返回 `[异常]`**（或 `STATUS: DEBATE`、`NEED_ENV_PROBE`、`RETRY_CODE`、`ESCALATE_*`、非零报错、数据异常）时才介入处理。
+- **禁短时轮询**：严禁循环 `sleep` 或反复调用 `status` / `manage_task`。仅针对后台纯脚本/远端 HPC 长任务（期间没有 subagent 发消息）最多用 `schedule` 设**一次 1 小时（`3600` 秒）后的摘要检查**（`TimerCondition` 绑定对应任务 ID，提前完成自动取消），到点看一次摘要后不再轮询也不再续设检查，只等完成回执。
+
+## 主动启动流程（先创建架构师 Agent）
+
+当用户主动启动 `lrw-bio-orchestrator` 任务时，按以下顺序执行：
+
+1. **第一步立即创建架构师 subagent 并与用户充分讨论**：调用 `define_subagent` 定义 `bio-architect`（`EnableWriteTools: false`, `EnableMCPTools: false`, `EnableSubagentTools: false`，系统提示词取自本插件目录下的 `agents/bio-architect.md`，相对本 `SKILL.md` 为 `../../agents/bio-architect.md`），随即调用 `invoke_subagent`（`Role: "Bio Architect"`；按角色要求使用 `Gemini Neon (High)`，否则 `inherit`），直接把任务目标、已知输入/工作区以及对应 `servers/*.md` 路径和精简摘要（仅调度器/核数内存/已核实工具名/未预装项，**不要粘贴全文**）交给它先做前提审视与方案设计。
+   - **首次设计必须走多轮交互式讨论**：架构师每轮通过 `STATUS: DEBATE` 聚焦抛出 1～3 个核心问题、权衡或质疑；主对话原样转达（合适时可直接用 `ask_question` 或自然对话交互），等用户回应后再用 `send_message` 回传给同一架构师 subagent 继续收敛，**禁止主对话替用户默认确认或跳过讨论**；
+   - **定稿后代码问题免打扰**：方案一旦在首轮讨论确定，后续因纯代码/工程问题（不改变科学问题、分组、核心阈值或输入输出契约）需要架构师时，由架构师自行拍板推进，不再拉起用户讨论（仅发 `[摘要]`）；涉及科学契约变更或真实数据异常时才交回用户；
+   - 若返回 `NEED_ENV_PROBE`：跑一次 `daemon_runner.py probe-env ...`，再把结果回传给该 subagent；
+   - 只有双方充分讨论确认并收到正式 `01_spec.md` 后，才落盘到 `<任务目录>/01_spec.md`（同步留一份 `00_request.md`）。
+2. **第二步交由守护脚本接管执行**：写入 `<任务目录>/01_spec.md` 后直接加 `--skip-architect` 调用 `daemon_runner.py run`（避免重复跑立项），由脚本自动走写码 → 实际环境极小数据 `smoke_test`（`lrw` 自动上传至远端计算节点/服务器执行） → 硬规则闸门 → 异构审码 → 哈希锁 → 执行监控 → 结果终审 → 可选出图。
+3. **长任务必须按份串行闭环**：若架构师将长任务拆成 `N` 份（如 `01_<stage>/`、`02_<stage>/`…），主对话**一次只推进当前一份**（写脚本 → 实际环境极小数据 `smoke_test` → 审核 → 运行 → 验收归档）。等当前份拿到 `PASS` 并归档后，再把实际产出摘要与路径传给同一个 `bio-architect` subagent 签发下一份 `01_spec.md`；禁止提前批量写完所有阶段脚本或一次全链提交。
+
+## `00_request.md` 最小模板
+
+```markdown
+# 任务目标
+一句话说明要回答的科学问题或分析目标
+
+# 执行环境与数据
+- 后端 / 工作区：local 或 lrw (<工作区名>)
+- 输入数据路径：（绝对路径或相对 work 根路径）
+- 物种 / 参考基因组 / 分组信息：
+
+# 预期输出与验收标准
+- 关键输出文件、筛选口径与必须检查的质控项
+```
+
+## 核心命令速查
+
+```powershell
+$runner = "<plugin_dir>/skills/lrw-bio-orchestrator/scripts/daemon_runner.py"
+
+# 查看本机与已注册 lrworkspace 远程工作区（含当前模型映射）
+python $runner workspaces
+
+# 仅在架构师要求 NEED_ENV_PROBE 时补探环境
+python $runner probe-env --backend lrw --workspace <工作区名> --tools codeml,mcscanx
+
+# 已有架构师定稿的 01_spec.md 时，跳过重复立项直接跑执行闭环
+python $runner run <任务目录> --skip-architect --backend lrw --workspace <工作区名> --detach-after-submit
+python $runner run <任务目录> --skip-architect -i --with-viz
+
+# 若完全交给脚本托管立项与多轮争辩（不先建对话内 subagent）
+python $runner run <任务目录> -i --with-viz
+python $runner debate <任务目录> -m "反驳依据或补充实验背景" --auto-continue  # 强推加 --force-accept-risk
+
+# 查状态、续跑、取消、附着监控已提交的 workspace_submit 作业阵列
+python $runner status <任务目录> --tail 40
+python $runner resume <任务目录> --with-viz
+python $runner cancel <任务目录>
+python $runner watch-array <任务目录> --workspace <工作区名> --job-id <JOB_ID> --run-dir ._lrworkspace_jobs/run.<ID> --post-action resume --detach-after-submit
+python $runner run <任务目录> --skip-architect --backend lrw --workspace <工作区名> --lrw-route array --cpu 24 --mem 140G --maxcpu 192
+
+# 单独唤醒 CNS 美工出多方案图 / 更新审美手册（visual-memory/ 由脚本自动读写）
+python $runner viz <任务目录> -f "主图用进化树对齐点阵图，禁用红绿，物种名斜体"
+python $runner learn-viz -f "所有差异表达图用雨云图展示原始分布并标效应量与n"
+python $runner learn-viz -r <顶刊参考脚本或笔记路径> -t "比较基因组共线性与选择压力主图"
+```

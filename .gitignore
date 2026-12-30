@@ -1,0 +1,30 @@
+# Auto-generated private server profiles (keep only *.template and README.md)
+skills/lrw-bio-orchestrator/servers/*.md
+!skills/lrw-bio-orchestrator/servers/README.md
+
+# Local visual learning archive overrides
+skills/lrw-bio-orchestrator/visual-memory/*.local.md
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Runtime task outputs & secrets
+tasks/
+state/
+results/
+bin/
+dist/
+.lrworkspace/
+.env
+*.env
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+*.local.*
+
+# OS / editor junk
+.DS_Store
+Thumbs.db

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "lrw-bio-orchestrator_lrworkspace": {
+      "command": "lrworkspace-mcp",
+      "args": []
+    }
+  }
+}
