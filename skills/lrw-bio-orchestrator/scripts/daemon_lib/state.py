@@ -11,7 +11,7 @@ import signal
 import subprocess
 from pathlib import Path
 
-from .core import IS_WINDOWS, now_iso, write_text_utf8_lf
+from .core import IS_WINDOWS, now_iso, read_text_utf8, write_text_utf8_lf
 
 
 def load_watch_state(task_dir: Path) -> dict[str, Any]:
@@ -370,3 +370,47 @@ def resolve_server_doc_path(servers_dir: Path, server_doc_spec: str, backend: st
     servers_dir.mkdir(parents=True, exist_ok=True)
     name = server_doc_spec if server_doc_spec.endswith(".md") else f"{server_doc_spec}.md"
     return (servers_dir / name).resolve()
+
+
+def record_plugin_feedback_if_flagged(task_dir: Path, source: str, report_text: str) -> bool:
+    """提取报告中的 [PLUGIN_ISSUE] 行并追加到 state/plugin_feedback.md（按文本去重，零 Token）。"""
+    if "[PLUGIN_ISSUE]" not in (report_text or ""):
+        return False
+    lines = report_text.splitlines()
+    hits: list[str] = []
+    i = 0
+    while i < len(lines):
+        if "[PLUGIN_ISSUE]" in lines[i]:
+            block = [lines[i].strip()]
+            j = i + 1
+            while j < len(lines) and j <= i + 3 and lines[j].startswith(("  ", "\t", "- ")):
+                block.append(lines[j].rstrip())
+                j += 1
+            hits.append("\n".join(block))
+            i = j
+        else:
+            i += 1
+    if not hits:
+        return False
+    fb_file = task_dir / "state" / "plugin_feedback.md"
+    fb_file.parent.mkdir(parents=True, exist_ok=True)
+    existing = read_text_utf8(fb_file, lossy=True) if fb_file.is_file() else ""
+    new_blocks = [h for h in hits if h not in existing]
+    if not new_blocks:
+        return False
+    header = "# 插件硬编码与设置改进待讨论记录\n" if not existing else existing.rstrip() + "\n"
+    addition = "".join(f"\n## [{source} @ {now_iso()}]\n{b}\n" for b in new_blocks)
+    write_text_utf8_lf(fb_file, header + addition)
+    print(f"[插件问题已记账] 来源={source} -> {fb_file}（任务完成后请与用户交互讨论改进）", flush=True)
+    return True
+
+
+def print_plugin_feedback_reminder(task_dir: Path) -> None:
+    """任务结束或熔断退出时，若存在待讨论的插件反馈记录则打印醒目提醒。"""
+    fb_file = task_dir / "state" / "plugin_feedback.md"
+    if fb_file.is_file() and read_text_utf8(fb_file, lossy=True).strip():
+        print(
+            f"\n[插件改进待讨论] 检测到 {fb_file}\n"
+            "  - 请在任务结束后向用户展示上述问题并开展交互式讨论，经确认后再修改插件（勿中途静默改动）。",
+            flush=True,
+        )

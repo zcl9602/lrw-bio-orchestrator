@@ -12,6 +12,7 @@ description: >-
 
 - 主对话**禁止读取**：`scripts/daemon_runner.py` 源码、`references/USAGE.md`、`visual-memory/*`，以及除 `bio-architect.md` 外的其他角色 `.md`（它们由守护脚本在独立子进程里自动加载）。
 - **严禁主对话绕过闭环亲自干活**：一旦进入 `lrw-bio-orchestrator` 任务，主对话**禁止**直接手改业务脚本 `scripts/*`、直接调 `workspace_write_file` 上传业务脚本、或绕开 `daemon_runner.py` 直接调 `workspace_submit` / `workspace_run` 提交计算作业与设短定时器轮询。无论遇到熔断（`ESCALATED_STATIC_REVIEW` / `EXEC_FAILED` / `AUDIT_RETRY` / `CIRCUIT_BROKEN`）还是发现运行太慢需要优化加速，**一律走完整闭环**：架构师判断（纯工程问题免打扰用户直接出 `03_escalation.md` 或修订意见）→ `daemon_runner.py resume <任务目录> --skip-architect`（自动喂给工程师改码 → 实际环境极小数据 `smoke_test` → 异构审码 → 哈希锁 → 守护提交与零额度监控 → 终审归档）；并行作业阵列走 `--lrw-route array` 或 `watch-array`。
+- **插件自身缺陷先记账、完事再交互改进**：若报错、误拦或返工根因来自本插件自身的硬编码、提示词冲突或不合理默认设置（不是普通任务脚本 bug），先让 `bio-architect` 记录证据到 `<任务目录>/state/plugin_feedback.md` 并推 `[异常]`，**不要在任务中途静默改动插件**；等当前任务完成后，再向用户提出交互式讨论（根因证据、改法与副作用），确认后再改插件并验证。
 - 仅在用户主动启动新任务、需要先创建架构师 subagent 时，读取一次本插件目录下的 `agents/bio-architect.md`（相对本 `SKILL.md` 为 `../../agents/bio-architect.md`）作为系统提示词。
 - 查集群目录、读文件、看日志等零散操作直接走 `lrworkspace` MCP，不要进本技能流程。
 - `helium` 模型默认固定 **`xhigh`**，不使用 `high` 档位。

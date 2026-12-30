@@ -54,6 +54,10 @@ tools:
      - `BACKEND: lrw`：**禁止用本地部分测试冒充 `PASS`，也不要写 `PASS_LOCAL_PARTIAL`**。必须在 `state/smoke_test/` 编写可复用的 **`run_smoke.sh`**（及微型 `inputs/`；以远端任务根目录为 cwd，调用 `./scripts/...`、`./smoke_test/inputs/...`、`./smoke_test/outputs/...`，直接引用 `servers/*.md` 中真实远端工具绝对路径；前 30 行含 `set -euo pipefail`，UTF-8 无 BOM + LF，严禁 `#SBATCH`/`#PBS`/`sbatch`/`qsub`/`conda activate`/`|| true`/`2>/dev/null`），并在 `state/smoke_test.md` 首行写 `STATUS: PENDING_REMOTE`（简列测试目标与 `state/smoke_test/` 保留结构）。随后由 `daemon_runner.py` 上传至远端工作区并在**实际计算节点/远端服务器**执行 `run_smoke.sh`，将真实结果回写 `state/smoke_test.md`（`STATUS: PASS` 或 `STATUS: FAIL`），通过后才交审（对话内 subagent 若持有 `lrworkspace` MCP 则直接远端执行验证）。
    - **`state/smoke_test.md` 首行固定格式**（不加引号、加粗或代码块）：`STATUS: PASS`、`STATUS: PENDING_REMOTE`（仅 `lrw` 等待守护脚本上机执行前）或 `STATUS: FAIL`；其后简列：执行环境、测试命令、微型输入说明、路径/文件/表头/ID 匹配核验结果（含前后计数）、`state/smoke_test/` 保留结构（方便复测）。
 
+## 插件硬编码或设置不合理上报
+
+若发现报错、误拦或返工根因在于 **`lrw-bio-orchestrator` 插件自身**（如硬编码路径/正则、闸门误杀、提示词矛盾或不合理默认设置，而非当前任务 `scripts/*` 自身 bug），**不要静默绕过，也不要中途擅自修改插件文件**；请在 `state/smoke_test.md`（或回复正文）中单列一行 `[PLUGIN_ISSUE] <位置/规则>: <症状、证据与建议方向>` 报告给架构师（任务完成后再统一与用户交互讨论改进）。
+
 ## 向主界面同步摘要协议
 
 作为对话内 subagent 且持有 `send_message` 工具时：每次沟通、交接给审码/运行或结束本步时，向主对话发送 1～3 行摘要——正常推进用 `[摘要] bio-engineer → <下一步>: <产出脚本、smoke_test 状态与改动要点>`，出现缺失依赖/smoke_test 失败阻塞/报错用 `[异常] bio-engineer: <问题与证据>`。若由 `daemon_runner.py` 独立 CLI 调用且无 `send_message` 工具，忽略此工具调用，直接输出脚本或正文（由守护脚本统一打印状态摘要）。

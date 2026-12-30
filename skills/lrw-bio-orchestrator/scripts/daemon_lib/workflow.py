@@ -37,6 +37,8 @@ from .state import (
     list_clean_script_files,
     load_watch_state,
     parse_spec_header,
+    print_plugin_feedback_reminder,
+    record_plugin_feedback_if_flagged,
     resolve_server_doc_path,
     save_watch_state,
 )
@@ -311,8 +313,13 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                     agy_mode=args.agy_mode,
                 )
                 if verdict == "STATUS: PASS":
+                    if (task_dir / "02_audit_result.md").is_file():
+                        record_plugin_feedback_if_flagged(task_dir, "result_auditor", read_text_utf8(task_dir / "02_audit_result.md", lossy=True))
+                    print_plugin_feedback_reminder(task_dir)
                     return
                 if verdict == "STATUS: ESCALATE_ARCHITECT":
+                    if (task_dir / "02_audit_result.md").is_file():
+                        record_plugin_feedback_if_flagged(task_dir, "result_auditor", read_text_utf8(task_dir / "02_audit_result.md", lossy=True))
                     watch["phase"] = "ESCALATED"
                     save_watch_state(task_dir, watch)
                     run_agy_agent(
@@ -330,6 +337,8 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                         agy_mode=args.agy_mode,
                         expected_output_file=escalation_file,
                     )
+                    if escalation_file.is_file():
+                        record_plugin_feedback_if_flagged(task_dir, "architect_diagnose", read_text_utf8(escalation_file, lossy=True))
                     print(
                         f"\n[已交架构师诊断] 请勿在主对话手改 scripts/、直接上传脚本或绕开守护脚本提交作业。\n"
                         f"  - 若 {escalation_file.name} 判定为纯工程/代码问题，请直接运行:\n"
@@ -338,6 +347,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                         f"  - 若涉及科学契约变更或真实数据异常，请先与用户确认并更新 01_spec.md 后再 resume。",
                         flush=True,
                     )
+                    print_plugin_feedback_reminder(task_dir)
                     sys.exit(1)
                 start_attempt = cur_attempt + 1
                 feedback_context = "上次运行退出码为 0 但结果未通过验收，请对照 02_audit_result.md 修复脚本。"
@@ -485,6 +495,9 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                                 )
                                 continue
 
+                    if smoke_file.is_file():
+                        record_plugin_feedback_if_flagged(task_dir, "engineer", read_text_utf8(smoke_file, lossy=True))
+
                     # 单轮纯文本直喂代码审核员（短纯 Shell 用 medium，含 Python/R 或 >=60 行用 high）
                     watch["phase"] = "CODE_REVIEWING"
                     save_watch_state(task_dir, watch)
@@ -519,6 +532,8 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
 
                     post_hash, per_file_sha = calc_scripts_sha256(scripts_dir)
                     status_line = read_first_status_line(review_code_file)
+                    if review_code_file.is_file():
+                        record_plugin_feedback_if_flagged(task_dir, "code_reviewer", read_text_utf8(review_code_file, lossy=True))
                     if post_hash == pre_hash and status_line == "STATUS: APPROVED":
                         write_text_utf8_lf(hash_lock_file, post_hash)
                         watch["phase"] = "APPROVED"
@@ -552,6 +567,8 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                         agy_mode=args.agy_mode,
                         expected_output_file=escalation_file,
                     )
+                    if escalation_file.is_file():
+                        record_plugin_feedback_if_flagged(task_dir, "architect_diagnose", read_text_utf8(escalation_file, lossy=True))
                     print(
                         f"\n[已交架构师诊断] 请勿在主对话手改 scripts/、直接上传脚本或绕开守护脚本提交作业。\n"
                         f"  - 若 {escalation_file.name} 判定为纯工程/代码问题，请直接运行:\n"
@@ -560,6 +577,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                         f"  - 若涉及科学契约变更或真实数据异常，请先与用户确认并更新 01_spec.md 后再 resume。",
                         flush=True,
                     )
+                    print_plugin_feedback_reminder(task_dir)
                     sys.exit(1)
 
             # Dry-run 到此安全结束
@@ -623,11 +641,16 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                 agy_mode=args.agy_mode,
             )
             if verdict == "STATUS: PASS":
+                if (task_dir / "02_audit_result.md").is_file():
+                    record_plugin_feedback_if_flagged(task_dir, "result_auditor", read_text_utf8(task_dir / "02_audit_result.md", lossy=True))
                 harvest_engineer_env_updates(scripts_dir, server_doc, target, bridge, ws_info)
                 if getattr(args, "with_viz", False):
                     run_visual_designer_workflow(task_dir=task_dir, args=args, bridge=bridge, ws_info=ws_info)
+                print_plugin_feedback_reminder(task_dir)
                 return
             if verdict == "STATUS: ESCALATE_ARCHITECT":
+                if (task_dir / "02_audit_result.md").is_file():
+                    record_plugin_feedback_if_flagged(task_dir, "result_auditor", read_text_utf8(task_dir / "02_audit_result.md", lossy=True))
                 watch["phase"] = "ESCALATED_DATA_ANOMALY"
                 save_watch_state(task_dir, watch)
                 print("[生物学数据异常] 停止盲目重跑，移交架构师输出 03_escalation.md...")
@@ -646,8 +669,13 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                     agy_mode=args.agy_mode,
                     expected_output_file=escalation_file,
                 )
+                if escalation_file.is_file():
+                    record_plugin_feedback_if_flagged(task_dir, "architect_diagnose", read_text_utf8(escalation_file, lossy=True))
+                print_plugin_feedback_reminder(task_dir)
                 sys.exit(1)
 
+            if (task_dir / "02_audit_result.md").is_file():
+                record_plugin_feedback_if_flagged(task_dir, "result_auditor", read_text_utf8(task_dir / "02_audit_result.md", lossy=True))
             watch["phase"] = "AUDIT_RETRY"
             save_watch_state(task_dir, watch)
             print(f"[结果被打回] 第 {attempt} 轮未通过结果验收，打回工程师重修。")
@@ -679,6 +707,9 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
             agy_mode=args.agy_mode,
             expected_output_file=escalation_file,
         )
+        if escalation_file.is_file():
+            record_plugin_feedback_if_flagged(task_dir, "architect_diagnose", read_text_utf8(escalation_file, lossy=True))
+        print_plugin_feedback_reminder(task_dir)
         sys.exit(1)
     finally:
         if bridge is not None:
