@@ -9,6 +9,7 @@ import os
 import platform
 import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -137,22 +138,52 @@ def split_cli_command(raw: str) -> list[str]:
     return parts
 
 
+_BASH_RUNNABLE_CACHE: dict[str, bool] = {}
+
+
+def _probe_bash_runnable(bash_path: str) -> bool:
+    """探测候选 bash 在当前进程/沙箱环境中是否真正可启动（过滤 Windows 沙箱下 MSYS NtCreateDirectoryObject 0xC0000022 等启动失败）。"""
+    cached = _BASH_RUNNABLE_CACHE.get(bash_path)
+    if cached is not None:
+        return cached
+    try:
+        res = subprocess.run(
+            [bash_path, "-n"],
+            input=b":\n",
+            capture_output=True,
+            text=False,
+            timeout=5,
+        )
+        ok = res.returncode == 0
+    except Exception:
+        ok = False
+    _BASH_RUNNABLE_CACHE[bash_path] = ok
+    return ok
+
+
 def find_real_bash() -> str | None:
-    """查找真实可用的 Bash（Windows 下跳过 WindowsApps/System32 的 WSL 占位符，避免 bash -n 挂起或路径格式错误）。"""
+    """查找真实可用的 Bash（Windows 下跳过 WSL 占位符并自检可启动性，避免 MSYS 沙箱 0xC0000022 误报）。"""
+    candidates: list[str] = []
     cand = shutil.which("bash")
     if cand and IS_WINDOWS:
         low = cand.replace("/", "\\").lower()
         if "\\windowsapps\\bash.exe" in low or "\\system32\\bash.exe" in low or "\\sysnative\\bash.exe" in low:
             cand = None
     if cand:
-        return cand
+        candidates.append(cand)
     if IS_WINDOWS:
         for git_bash in (
             Path("C:/Program Files/Git/bin/bash.exe"),
+            Path("C:/Program Files/Git/usr/bin/bash.exe"),
             Path("C:/Program Files (x86)/Git/bin/bash.exe"),
         ):
             if git_bash.is_file():
-                return str(git_bash)
+                s = str(git_bash)
+                if s not in candidates:
+                    candidates.append(s)
+    for path in candidates:
+        if _probe_bash_runnable(path):
+            return path
     return None
 
 

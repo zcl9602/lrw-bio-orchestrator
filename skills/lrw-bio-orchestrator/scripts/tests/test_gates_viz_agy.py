@@ -14,7 +14,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from daemon_lib import agy_client, gates, viz  # noqa: E402
+from daemon_lib import agy_client, core, gates, viz  # noqa: E402
 
 
 class TestGates(unittest.TestCase):
@@ -109,6 +109,84 @@ class TestGates(unittest.TestCase):
             errs2 = gates.zero_token_pre_gate(scripts_dir, server_doc, target)
             self.assertTrue(any("GHOST_BIN" in e for e in errs2))
             self.assertFalse(any("helper.py" in e for e in errs2))
+
+    def test_windows_msys_sandbox_bash_failure_is_skipped_not_syntax_error(self) -> None:
+        smoke_entry = gates.build_remote_smoke_entry_sh()
+        self.assertIn('for _sf in "$TASK_ROOT"/scripts/*.sh; do', smoke_entry)
+        self.assertIn('bash -n "$_sf" || exit 78', smoke_entry)
+
+        # 1. find_real_bash returns None when candidate fails MSYS sandbox startup probe
+        msys_err = mock.MagicMock(
+            returncode=1,
+            stderr=b"0 [main] bash (123) NtCreateDirectoryObject: 0xC0000022\n",
+        )
+        with (
+            mock.patch.dict(core._BASH_RUNNABLE_CACHE, {}, clear=True),
+            mock.patch.object(core.shutil, "which", return_value=r"C:\Program Files\Git\bin\bash.exe"),
+            mock.patch.object(core.subprocess, "run", return_value=msys_err),
+        ):
+            self.assertIsNone(core.find_real_bash())
+
+        # 2. Remote lrw gates must NEVER invoke local bash -n; local mode MUST strictly check in local env (never skip silently)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts_dir = root / "scripts"
+            smoke_dir = root / "state" / "smoke_test"
+            scripts_dir.mkdir(parents=True)
+            smoke_dir.mkdir(parents=True)
+            server_doc = root / "hpc.md"
+            server_doc.write_text("# hpc\n", encoding="utf-8")
+            (scripts_dir / "run.sh").write_text("#!/usr/bin/env bash\nset -euo pipefail\necho ok\n", encoding="utf-8", newline="\n")
+            (smoke_dir / "run_smoke.sh").write_text("#!/usr/bin/env bash\nset -euo pipefail\necho ok\n", encoding="utf-8", newline="\n")
+            lrw_target = {"backend": "lrw", "lrw_route": "submit"}
+            local_target = {"backend": "local"}
+
+            with (
+                mock.patch.object(gates, "find_real_bash", side_effect=AssertionError("lrw must not probe local bash")),
+                mock.patch.object(gates.subprocess, "run", side_effect=AssertionError("lrw must not run local bash -n")),
+            ):
+                self.assertEqual(gates.zero_token_pre_gate(scripts_dir, server_doc, lrw_target), [])
+                self.assertEqual(gates.zero_token_smoke_script_gate(smoke_dir, lrw_target), [])
+
+            # In local mode, MSYS startup failure or missing local bash MUST fail the gate (never silently skip)
+            with (
+                mock.patch.object(gates, "find_real_bash", return_value=r"C:\Program Files\Git\bin\bash.exe"),
+                mock.patch.object(gates.subprocess, "run", return_value=msys_err),
+            ):
+                msys_local_errs = gates.zero_token_pre_gate(scripts_dir, server_doc, local_target)
+                self.assertTrue(any("无法启动 MSYS bash" in e for e in msys_local_errs), msg=str(msys_local_errs))
+
+            with mock.patch.object(gates, "find_real_bash", return_value=None):
+                no_bash_errs = gates.zero_token_pre_gate(scripts_dir, server_doc, local_target)
+                self.assertTrue(any("未找到真实可用的 bash" in e for e in no_bash_errs), msg=str(no_bash_errs))
+
+            # In local mode, real bash syntax errors are caught
+            with (
+                mock.patch.object(gates, "find_real_bash", return_value="/usr/bin/bash"),
+                mock.patch.object(
+                    gates.subprocess,
+                    "run",
+                    return_value=mock.MagicMock(returncode=2, stderr=b"bash: line 3: unexpected EOF\n"),
+                ),
+            ):
+                pre_errs = gates.zero_token_pre_gate(scripts_dir, server_doc, local_target)
+                self.assertTrue(any("Bash 语法错误" in e for e in pre_errs))
+
+            # In local mode, PowerShell .ps1 scripts are syntax-checked in local PowerShell
+            ps_dir = root / "scripts_ps"
+            ps_dir.mkdir()
+            (ps_dir / "run.ps1").write_text('$ErrorActionPreference = "Stop"\nWrite-Host "ok"\n', encoding="utf-8", newline="\n")
+            with (
+                mock.patch.object(gates.shutil, "which", return_value="powershell.exe"),
+                mock.patch.object(gates.subprocess, "run", return_value=mock.MagicMock(returncode=0, stderr=b"", stdout=b"")),
+            ):
+                self.assertEqual(gates.zero_token_pre_gate(ps_dir, server_doc, local_target), [])
+            with (
+                mock.patch.object(gates.shutil, "which", return_value="powershell.exe"),
+                mock.patch.object(gates.subprocess, "run", return_value=mock.MagicMock(returncode=1, stderr=b"Missing closing '}'\n", stdout=b"")),
+            ):
+                ps_errs = gates.zero_token_pre_gate(ps_dir, server_doc, local_target)
+                self.assertTrue(any("PowerShell 语法错误" in e for e in ps_errs))
 
 
 class TestViz(unittest.TestCase):

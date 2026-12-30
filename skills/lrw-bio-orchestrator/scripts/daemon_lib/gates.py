@@ -28,6 +28,60 @@ def find_local_entry_script(scripts_dir: Path) -> tuple[str, Path] | None:
     return None
 
 
+_MSYS_SANDBOX_ERR_MARKERS = (
+    "ntcreatedirectoryobject",
+    "0xc0000022",
+    "status_access_denied",
+    "cygwin's heap",
+    "msys-2.0.dll",
+)
+
+
+def _check_bash_syntax_local(real_bash: str, lf_bytes: bytes) -> tuple[bool, str | None]:
+    """仅用于 backend=local：在当前本地 Bash 环境严格执行 bash -n 校验（绝不静默跳过）。"""
+    try:
+        res = subprocess.run([real_bash, "-n"], input=lf_bytes, capture_output=True, text=False, timeout=15)
+    except Exception as exc:
+        return False, f"本地 bash -n 执行异常 ({exc})；本地模式请确保 bash 可运行或改用 scripts/run.py / run.ps1"
+    if res.returncode == 0:
+        return True, None
+    err_txt = decode_bytes_safe(res.stderr).strip()
+    low = err_txt.lower()
+    if any(m in low for m in _MSYS_SANDBOX_ERR_MARKERS):
+        first_line = err_txt.splitlines()[0] if err_txt else f"exit={res.returncode}"
+        return (
+            False,
+            f"当前本地环境无法启动 MSYS bash ({first_line})，无法在本地校验/运行 Shell 脚本；"
+            "本地模式请改用 scripts/run.py 或 scripts/run.ps1，或在可用的本地 Bash 环境中运行",
+        )
+    return False, f"存在 Bash 语法错误:\n{err_txt}"
+
+
+def _check_ps1_syntax_local(ps1_path: Path) -> tuple[bool, str | None]:
+    """仅用于 backend=local：在本地 PowerShell 环境中通过语言解析器校验 .ps1 语法。"""
+    ps_bin = shutil.which("pwsh") or shutil.which("powershell")
+    if not ps_bin:
+        return False, "当前本地环境未找到 powershell / pwsh，无法校验并执行 .ps1 脚本；请改用 scripts/run.py"
+    script = (
+        "$e = $null; "
+        "[void][System.Management.Automation.Language.Parser]::ParseFile($args[0], [ref]$null, [ref]$e); "
+        "if ($e -and $e.Count -gt 0) { $e | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }; exit 1 }"
+    )
+    try:
+        res = subprocess.run(
+            [ps_bin, "-NoProfile", "-Command", script, str(ps1_path.resolve())],
+            capture_output=True,
+            text=False,
+            timeout=15,
+        )
+    except Exception as exc:
+        return False, f"本地 PowerShell 语法检查调用失败 ({exc})"
+    if res.returncode == 0:
+        return True, None
+    err_txt = decode_bytes_safe(res.stderr).strip() or decode_bytes_safe(res.stdout).strip()
+    return False, f"存在 PowerShell 语法错误:\n{err_txt}"
+
+
 def _collect_python_docstring_spans(tree: ast.AST) -> list[tuple[tuple[int, int], tuple[int, int]]]:
     spans: list[tuple[tuple[int, int], tuple[int, int]]] = []
     for node in ast.walk(tree):
@@ -112,16 +166,16 @@ def zero_token_pre_gate(
             if not entry_sh.is_file():
                 return ["远程 lrw 模式下必须提供主入口脚本 scripts/run.sh"]
             entry_kind, entry_path = "bash", entry_sh
-    else:
+    real_bash = find_real_bash() if backend == "local" else None
+    if backend != "lrw":
         found = find_local_entry_script(scripts_dir)
         if not found:
             return ["本地 local 模式下必须提供 scripts/run.py、scripts/run.ps1 或 scripts/run.sh 之一作为主入口"]
         entry_kind, entry_path = found
-        if entry_kind == "bash" and not find_real_bash():
-            errors.append("本地模式使用了 scripts/run.sh，但当前机器未找到真实可用的 bash（已跳过 WSL 占位符）；请改写为 scripts/run.py 或 scripts/run.ps1")
+        if entry_kind == "bash" and not real_bash:
+            errors.append("本地模式使用了 scripts/run.sh，但当前机器未找到真实可用的 bash（已跳过 WSL 占位符或当前沙箱无法启动 MSYS bash）；请改写为 scripts/run.py 或 scripts/run.ps1")
 
-    # 1. 内存级 Python 语法树检查（不产生 .pyc 污染 scripts/ 哈希）、UTF-8 BOM/CRLF 检查与本地 Bash 语法检查
-    real_bash = find_real_bash()
+    # 1. 内存级 Python 语法树检查（不产生 .pyc 污染 scripts/ 哈希）、UTF-8 BOM/CRLF 检查；仅 local 模式在本机对应环境中校验 .sh / .ps1（lrw 交由远端 Linux 首步 bash -n）
     for f in files:
         raw_bytes = f.read_bytes()
         if raw_bytes.startswith(b"\xef\xbb\xbf") and (f.suffix in (".sh", ".py", ".pl") or f.resolve() == entry_path.resolve()):
@@ -138,12 +192,19 @@ def zero_token_pre_gate(
                 ast.parse(content, filename=f.name)
             except SyntaxError as exc:
                 errors.append(f"{f.name} 存在 Python 语法错误 (行 {exc.lineno}): {exc.msg}")
-        elif f.suffix == ".sh" and real_bash:
-            # 以二进制 LF 字节通过 stdin 喂给真实 bash -n，避免 Windows text=True 把 \n 转回 \r\n 造成假报错
-            lf_bytes = content.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
-            res = subprocess.run([real_bash, "-n"], input=lf_bytes, capture_output=True, text=False)
-            if res.returncode != 0:
-                errors.append(f"{f.name} 存在 Bash 语法错误:\n{decode_bytes_safe(res.stderr).strip()}")
+        elif backend == "local" and f.suffix == ".sh":
+            if not real_bash:
+                if f.resolve() != entry_path.resolve():
+                    errors.append(f"{f.name}: 本地环境未找到真实可用的 bash（已跳过 WSL 占位符或沙箱无法启动 MSYS bash），无法在本地校验/运行 Shell 脚本；请改用 .py 或 .ps1")
+            else:
+                lf_bytes = content.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+                ok_sh, err_sh = _check_bash_syntax_local(real_bash, lf_bytes)
+                if not ok_sh:
+                    errors.append(f"{f.name} {err_sh or 'Bash 检查失败'}")
+        elif backend == "local" and f.suffix == ".ps1":
+            ok_ps, err_ps = _check_ps1_syntax_local(f)
+            if not ok_ps:
+                errors.append(f"{f.name} {err_ps or 'PowerShell 检查失败'}")
 
     # 2. 主入口严苛头部检查
     entry_lines = entry_path.read_text(encoding="utf-8-sig").splitlines()
@@ -280,13 +341,7 @@ def zero_token_smoke_script_gate(smoke_dir: Path, target: dict[str, Any]) -> lis
     if "set -euo pipefail" not in header_30:
         errors.append("state/smoke_test/run_smoke.sh 前 30 行内缺少 'set -euo pipefail'")
 
-    real_bash = find_real_bash()
-    if real_bash:
-        lf_bytes = content.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
-        res = subprocess.run([real_bash, "-n"], input=lf_bytes, capture_output=True, text=False)
-        if res.returncode != 0:
-            errors.append(f"state/smoke_test/run_smoke.sh 存在 Bash 语法错误:\n{decode_bytes_safe(res.stderr).strip()}")
-
+    # 远程 lrw 环境下不在本机执行 bash -n，统一由远端 Linux ._smoke_entry.sh 首步校验 run_smoke.sh 与 scripts/*.sh
     scan_txt = _strip_comments_for_scan(".sh", content)
     for pat, msg in [
         (r"\bconda\s+activate\b", "严禁使用 conda activate，请直接引用环境档案中的软件二进制绝对路径"),
@@ -323,6 +378,10 @@ case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
 esac
 
 trap 'rm -f "$TASK_ROOT/smoke_test/._run_smoke_lf.sh"' EXIT
+for _sf in "$TASK_ROOT"/scripts/*.sh; do
+    [ -f "$_sf" ] || continue
+    bash -n "$_sf" || exit 78
+done
 LC_ALL=C awk 'NR==1{sub(/^\357\273\277/,"")} {sub(/\r$/,""); print}' "$TASK_ROOT/smoke_test/run_smoke.sh" > "$TASK_ROOT/smoke_test/._run_smoke_lf.sh"
 bash -n "$TASK_ROOT/smoke_test/._run_smoke_lf.sh" || exit 78
 bash "$TASK_ROOT/smoke_test/._run_smoke_lf.sh"
