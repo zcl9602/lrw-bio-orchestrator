@@ -47,6 +47,8 @@ def interactive_select_target(args: argparse.Namespace) -> dict[str, Any]:
     for idx, ch in enumerate(choices, 1):
         print(f"  {idx}. {ch['label']}")
     raw_idx = input(f"请选择目标编号 [1-{len(choices)}, 默认 1]: ").strip() or "1"
+    if not raw_idx.isdigit():
+        raise RuntimeError(f"无效的目标编号输入: {raw_idx!r}（请输入 1-{len(choices)} 的整数）")
     picked = choices[max(0, min(len(choices) - 1, int(raw_idx) - 1))]
 
     overrides: dict[str, Any] = {

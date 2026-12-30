@@ -136,6 +136,25 @@ def split_cli_command(raw: str) -> list[str]:
     return parts
 
 
+def find_real_bash() -> str | None:
+    """查找真实可用的 Bash（Windows 下跳过 WindowsApps/System32 的 WSL 占位符，避免 bash -n 挂起或路径格式错误）。"""
+    cand = shutil.which("bash")
+    if cand and IS_WINDOWS:
+        low = cand.replace("/", "\\").lower()
+        if "\\windowsapps\\bash.exe" in low or "\\system32\\bash.exe" in low or "\\sysnative\\bash.exe" in low:
+            cand = None
+    if cand:
+        return cand
+    if IS_WINDOWS:
+        for git_bash in (
+            Path("C:/Program Files/Git/bin/bash.exe"),
+            Path("C:/Program Files (x86)/Git/bin/bash.exe"),
+        ):
+            if git_bash.is_file():
+                return str(git_bash)
+    return None
+
+
 def _normalize_thinking_tier(thinking: str) -> str:
     t = (thinking or "high").strip().lower()
     if t == "exhigh":

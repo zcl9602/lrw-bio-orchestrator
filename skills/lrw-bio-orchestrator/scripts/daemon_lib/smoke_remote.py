@@ -7,10 +7,10 @@ import re
 import shlex
 import time
 
-from .backends import query_lrw_job_once
+from .backends import query_lrw_job_once, upload_scripts_tree
 from .core import now_iso, write_text_utf8_lf
 from .gates import build_remote_smoke_entry_sh
-from .state import _filter_batch_options, denoise_log_text, derive_default_jobname, list_clean_script_files
+from .state import _filter_batch_options, denoise_log_text, derive_default_jobname
 
 
 def _upload_smoke_tree(bridge: LrwMcpBridge, ws_id: str, rel_dir: str, smoke_dir: Path, max_file_bytes: int = 5 * 1024 * 1024) -> int:
@@ -80,18 +80,7 @@ def run_remote_smoke_test(
     node_mode = str(ws_info.get("node_execution_mode") or "")
 
     # 1. 上传 scripts/* 与 state/smoke_test/*（跳过 outputs/）
-    for local_f in list_clean_script_files(scripts_dir):
-        rel_in_scripts = local_f.relative_to(scripts_dir).as_posix()
-        bridge.call_tool(
-            "workspace_write_file",
-            {
-                "workspace_id": ws_id,
-                "relative_path": f"{rel_dir}/scripts/{rel_in_scripts}",
-                "local_path": str(local_f.resolve()),
-                "transport": "auto",
-                "timeout_sec": 300,
-            },
-        )
+    upload_scripts_tree(bridge, ws_id, rel_dir, scripts_dir)
     uploaded_smoke = _upload_smoke_tree(bridge, ws_id, rel_dir, smoke_dir)
     bridge.call_tool(
         "workspace_write_file",
@@ -131,6 +120,30 @@ def run_remote_smoke_test(
         if base_batch.get(k):
             smoke_batch[k] = base_batch[k]
 
+    def _poll_smoke_handle(rec: dict[str, Any], label: str, fallback_where: str = "") -> tuple[int, str, str, str]:
+        waited = 0
+        unknowns = 0
+        while True:
+            snap = query_lrw_job_once(bridge, rec, tail_lines=40)
+            if snap.get("done"):
+                where = fallback_where or str(snap.get("hostname") or label)
+                return (
+                    int(snap.get("exit_code") if snap.get("exit_code") is not None else 1),
+                    str(snap.get("stdout_tail") or ""),
+                    str(snap.get("stderr_tail") or ""),
+                    where,
+                )
+            if snap.get("unknown"):
+                unknowns += 1
+                if unknowns >= 3:
+                    raise RuntimeError(f"远端 smoke_test {label} 连续 3 次状态 unknown，请核查集群调度器后再试。")
+            else:
+                unknowns = 0
+            if waited >= max_wait_sec:
+                raise RuntimeError(f"远端 smoke_test {label} 等待超过 {max_wait_sec}s 仍未结束，请先检查队列状态。")
+            time.sleep(poll_sec)
+            waited += poll_sec
+
     def _run_submit_fallback() -> tuple[int, str, str, str]:
         sub_args: dict[str, Any] = {
             "workspace_id": ws_id,
@@ -156,22 +169,7 @@ def run_remote_smoke_test(
             "job_id": str(job_id),
         }
         print(f"[远端 smoke_test] 已提交轻量队列验证作业 job_id={job_id} (cpu={smoke_batch['cpu']}, mem={smoke_batch['mem']})", flush=True)
-        waited = 0
-        unknowns = 0
-        while True:
-            snap = query_lrw_job_once(bridge, rec, tail_lines=40)
-            if snap.get("done"):
-                return int(snap.get("exit_code") if snap.get("exit_code") is not None else 1), str(snap.get("stdout_tail") or ""), str(snap.get("stderr_tail") or ""), f"job_id={job_id}"
-            if snap.get("unknown"):
-                unknowns += 1
-                if unknowns >= 3:
-                    raise RuntimeError(f"远端 smoke_test 作业 {job_id} 连续 3 次状态 unknown，请核查集群调度器后再试。")
-            else:
-                unknowns = 0
-            if waited >= max_wait_sec:
-                raise RuntimeError(f"远端 smoke_test 作业 {job_id} 等待超过 {max_wait_sec}s 仍未结束，请先检查队列状态。")
-            time.sleep(poll_sec)
-            waited += poll_sec
+        return _poll_smoke_handle(rec, f"作业 {job_id}", fallback_where=f"job_id={job_id}")
 
     print(f"[远端 smoke_test] workspace={ws_name} | rel={rel_dir}/smoke_test | uploaded={uploaded_smoke} files", flush=True)
     t0 = time.monotonic()
@@ -223,34 +221,18 @@ def run_remote_smoke_test(
                 exec_where = str(res.get("compute_node") or "compute-ssh")
             elif res.get("task_id"):
                 rec = {"backend": "lrw", "handle_type": "ssh_task", "workspace_id": ws_id, "task_id": str(res["task_id"])}
-                waited = 0
-                while True:
-                    snap = query_lrw_job_once(bridge, rec, tail_lines=40)
-                    if snap.get("done"):
-                        rc = int(snap.get("exit_code") if snap.get("exit_code") is not None else 1)
-                        out_txt = str(snap.get("stdout_tail") or "")
-                        err_txt = str(snap.get("stderr_tail") or "")
-                        exec_where = str(snap.get("hostname") or res.get("compute_node") or f"task_id={res['task_id']}")
-                        break
-                    if waited >= max_wait_sec:
-                        raise RuntimeError(f"远端 smoke_test task_id={res['task_id']} 等待超过 {max_wait_sec}s 仍未结束。")
-                    time.sleep(poll_sec)
-                    waited += poll_sec
+                rc, out_txt, err_txt, exec_where = _poll_smoke_handle(
+                    rec,
+                    f"task_id={res['task_id']}",
+                    fallback_where=str(res.get("compute_node") or f"task_id={res['task_id']}"),
+                )
             elif res.get("job_id"):
                 rec = {"backend": "lrw", "handle_type": "scheduler_job", "workspace_id": ws_id, "job_id": str(res["job_id"])}
-                waited = 0
-                while True:
-                    snap = query_lrw_job_once(bridge, rec, tail_lines=40)
-                    if snap.get("done"):
-                        rc = int(snap.get("exit_code") if snap.get("exit_code") is not None else 1)
-                        out_txt = str(snap.get("stdout_tail") or "")
-                        err_txt = str(snap.get("stderr_tail") or "")
-                        exec_where = f"job_id={res['job_id']}"
-                        break
-                    if waited >= max_wait_sec:
-                        raise RuntimeError(f"远端 smoke_test job_id={res['job_id']} 等待超过 {max_wait_sec}s 仍未结束。")
-                    time.sleep(poll_sec)
-                    waited += poll_sec
+                rc, out_txt, err_txt, exec_where = _poll_smoke_handle(
+                    rec,
+                    f"job_id={res['job_id']}",
+                    fallback_where=f"job_id={res['job_id']}",
+                )
             else:
                 raise RuntimeError(f"远端 smoke_test 返回了未识别结构: {json.dumps(res, ensure_ascii=False)}")
         except Exception as exc:

@@ -98,10 +98,15 @@ class LrwMcpBridge:
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         result = self._rpc("tools/call", {"name": name, "arguments": arguments})
         content = result.get("content", [])
+        text = content[0].get("text", "{}") if content else "{}"
+        if result.get("isError"):
+            raise RuntimeError(f"MCP 工具报错 [{name}]: {text}")
         if not content:
             return {}
-        text = content[0].get("text", "{}")
-        return json.loads(text)
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"MCP 工具返回了非 JSON 文本 [{name}]: {text[:500]}") from exc
 
     def list_workspaces_detailed(self) -> list[dict[str, Any]]:
         disc = self.call_tool("workspace_discover", {})
@@ -152,7 +157,10 @@ class LrwMcpBridge:
             login_res = self.call_tool("workspace_login", {"workspace_id": ws_id})
             req_id = str(login_res["request_id"])
             print(f"[私密登录] 请在弹出的 lrworkspace 本机窗口中输入 {target.get('remote_host')} 的密码...")
+            deadline = time.monotonic() + 300
             while True:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"本机私密登录超时（300s 未完成），请重试或先用命令行登录 {name_or_id}。")
                 time.sleep(2)
                 st = self.call_tool("workspace_login_status", {"request_id": req_id})
                 status = st.get("status")
@@ -160,6 +168,6 @@ class LrwMcpBridge:
                     print("[私密登录] 认证成功，当前守护进程内自动复用该会话。")
                     target["authentication_ready"] = True
                     break
-                if status in ("cancelled", "failed"):
+                if status not in ("pending", "running", "awaiting_user", "in_progress", None):
                     raise RuntimeError(f"本机私密登录未完成: {json.dumps(st, ensure_ascii=False)}")
         return target

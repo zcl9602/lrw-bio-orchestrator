@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 
 from .agy_client import read_first_status_line
-from .core import decode_bytes_safe, read_text_utf8, write_text_utf8_lf
+from .core import decode_bytes_safe, find_real_bash, read_text_utf8, write_text_utf8_lf
 from .state import _normalize_commands_relpath, list_clean_script_files
 
 
@@ -23,6 +23,33 @@ def find_local_entry_script(scripts_dir: Path) -> tuple[str, Path] | None:
         if p.is_file():
             return kind, p
     return None
+
+
+def _strip_comments_for_scan(suffix: str, text: str) -> str:
+    """扫描禁用模式前剥离注释行（以及 Python 字符串/文档注释），避免注释文字触发误杀。"""
+    if suffix == ".py":
+        try:
+            import io
+            import tokenize
+            out: list[str] = []
+            for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+                if tok.type in (tokenize.COMMENT, tokenize.STRING):
+                    continue
+                out.append(tok.string)
+                if tok.type in (tokenize.NEWLINE, tokenize.NL):
+                    out.append("\n")
+                else:
+                    out.append(" ")
+            return "".join(out)
+        except (tokenize.TokenError, IndentationError):
+            pass
+    kept: list[str] = []
+    for ln in text.splitlines():
+        s = ln.lstrip()
+        if s.startswith("#") and not s.startswith(("#SBATCH", "#PBS")):
+            continue
+        kept.append(ln)
+    return "\n".join(kept)
 
 
 def zero_token_pre_gate(
@@ -58,14 +85,17 @@ def zero_token_pre_gate(
         if not found:
             return ["本地 local 模式下必须提供 scripts/run.py、scripts/run.ps1 或 scripts/run.sh 之一作为主入口"]
         entry_kind, entry_path = found
-        if entry_kind == "bash" and not shutil.which("bash"):
-            errors.append("本地模式使用了 scripts/run.sh，但当前机器 PATH 中未找到 bash；请改写为 scripts/run.py 或 scripts/run.ps1")
+        if entry_kind == "bash" and not find_real_bash():
+            errors.append("本地模式使用了 scripts/run.sh，但当前机器未找到真实可用的 bash（已跳过 WSL 占位符）；请改写为 scripts/run.py 或 scripts/run.ps1")
 
-    # 1. 内存级 Python 语法树检查（不产生 .pyc 污染 scripts/ 哈希）、UTF-8 BOM 检查与本地 Bash 语法检查
+    # 1. 内存级 Python 语法树检查（不产生 .pyc 污染 scripts/ 哈希）、UTF-8 BOM/CRLF 检查与本地 Bash 语法检查
+    real_bash = find_real_bash()
     for f in files:
         raw_bytes = f.read_bytes()
         if raw_bytes.startswith(b"\xef\xbb\xbf") and (f.suffix in (".sh", ".py", ".pl") or f.resolve() == entry_path.resolve()):
             errors.append(f"{f.name} 包含 UTF-8 BOM (EF BB BF)，在 Linux 下会破坏 shebang 或解释器解析，请改为无 BOM UTF-8")
+        if backend == "lrw" and f.suffix == ".sh" and b"\r\n" in raw_bytes:
+            errors.append(f"{f.name} 包含 Windows CRLF (\\r\\n) 行尾，远程辅助 Shell 脚本须统一为 LF")
         try:
             content = raw_bytes.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
@@ -76,10 +106,10 @@ def zero_token_pre_gate(
                 ast.parse(content, filename=f.name)
             except SyntaxError as exc:
                 errors.append(f"{f.name} 存在 Python 语法错误 (行 {exc.lineno}): {exc.msg}")
-        elif f.suffix == ".sh" and shutil.which("bash"):
-            # 以二进制 LF 字节通过 stdin 喂给 bash -n，避免 Windows text=True 把 \n 转回 \r\n 造成假报错
+        elif f.suffix == ".sh" and real_bash:
+            # 以二进制 LF 字节通过 stdin 喂给真实 bash -n，避免 Windows text=True 把 \n 转回 \r\n 造成假报错
             lf_bytes = content.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
-            res = subprocess.run(["bash", "-n"], input=lf_bytes, capture_output=True, text=False)
+            res = subprocess.run([real_bash, "-n"], input=lf_bytes, capture_output=True, text=False)
             if res.returncode != 0:
                 errors.append(f"{f.name} 存在 Bash 语法错误:\n{decode_bytes_safe(res.stderr).strip()}")
 
@@ -107,7 +137,7 @@ def zero_token_pre_gate(
         ])
 
     for f in files:
-        text = f.read_text(encoding="utf-8-sig")
+        text = _strip_comments_for_scan(f.suffix.lower(), f.read_text(encoding="utf-8-sig"))
         for pat, msg in banned_patterns:
             if re.search(pat, text, flags=re.M):
                 errors.append(f"{f.name}: {msg}")
@@ -121,7 +151,8 @@ def zero_token_pre_gate(
         is_bin = var_name.endswith(("_BIN", "_EXEC"))
         is_input = var_name.endswith(("_IN", "_REF", "_FA", "_FASTA", "_GFF", "_GTF", "_BAM", "_VCF", "_FQ", "_TSV", "_CSV"))
         is_self_managed_env = ("/.pixi/" in raw_path or "/.venv/" in raw_path or "pixi-envs/" in raw_path)
-        if is_bin and allowed_doc_text and (raw_path not in allowed_doc_text) and not is_self_managed_env:
+        exact_path_present = bool(re.search(rf"(?<![\w./\\-]){re.escape(raw_path)}(?![\w./\\-])", allowed_doc_text))
+        if is_bin and allowed_doc_text and (not exact_path_present) and not is_self_managed_env:
             errors.append(
                 f"软件路径 {var_name}='{raw_path}' 未在环境档案 {server_doc.name} 中登记；"
                 "严禁猜测路径，若需独立安装请使用已登记的 pixi 在工作区内创建 .pixi 环境"
@@ -187,12 +218,14 @@ def zero_token_smoke_script_gate(smoke_dir: Path, target: dict[str, Any]) -> lis
     if "set -euo pipefail" not in header_30:
         errors.append("state/smoke_test/run_smoke.sh 前 30 行内缺少 'set -euo pipefail'")
 
-    if shutil.which("bash"):
+    real_bash = find_real_bash()
+    if real_bash:
         lf_bytes = content.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
-        res = subprocess.run(["bash", "-n"], input=lf_bytes, capture_output=True, text=False)
+        res = subprocess.run([real_bash, "-n"], input=lf_bytes, capture_output=True, text=False)
         if res.returncode != 0:
             errors.append(f"state/smoke_test/run_smoke.sh 存在 Bash 语法错误:\n{decode_bytes_safe(res.stderr).strip()}")
 
+    scan_txt = _strip_comments_for_scan(".sh", content)
     for pat, msg in [
         (r"\bconda\s+activate\b", "严禁使用 conda activate，请直接引用环境档案中的软件二进制绝对路径"),
         (r"\|\|\s*true\b", "检测到 '|| true' 强行吞报错"),
@@ -200,7 +233,7 @@ def zero_token_smoke_script_gate(smoke_dir: Path, target: dict[str, Any]) -> lis
         (r"^#(?:SBATCH|PBS)\b", "lrworkspace 统一接管调度资源，run_smoke.sh 内禁止写 #SBATCH / #PBS 头"),
         (r"\b(?:sbatch|qsub)\s+", "lrworkspace 禁止在 run_smoke.sh 内嵌套调用 sbatch / qsub"),
     ]:
-        if re.search(pat, content, flags=re.M):
+        if re.search(pat, scan_txt, flags=re.M):
             errors.append(f"state/smoke_test/run_smoke.sh: {msg}")
     return errors
 
@@ -357,14 +390,15 @@ if command -v sha256sum >/dev/null 2>&1; then
 __SHA_BLOCK__
 fi
 
-# 2. 计算节点实地语法与路径预检（LC_ALL=C 字节级剥离 Windows 可能残留的 UTF-8 BOM 与 CR）
-LC_ALL=C awk 'NR==1{sub(/^\357\273\277/,"")} {sub(/\r$/,""); print}' "$TASK_ROOT/scripts/run.sh" > "$TASK_ROOT/logs/._run_lf.sh"
-bash -n "$TASK_ROOT/logs/._run_lf.sh" || exit 78
+# 2. 计算节点实地语法与路径预检（写入 scripts/._run_lf.sh 以保持 BASH_SOURCE[0] 仍指向 scripts/，结束后清理）
+LC_ALL=C awk 'NR==1{sub(/^\357\273\277/,"")} {sub(/\r$/,""); print}' "$TASK_ROOT/scripts/run.sh" > "$TASK_ROOT/scripts/._run_lf.sh"
+bash -n "$TASK_ROOT/scripts/._run_lf.sh" || { rm -f "$TASK_ROOT/scripts/._run_lf.sh"; exit 78; }
 __CHECKS_BLOCK__
 
 # 3. 同步重定向执行主脚本（零 /dev/fd 进程替换依赖，避免 HPC 容器或受限节点报错与 tee 竞态）
-bash "$TASK_ROOT/logs/._run_lf.sh" >"$TASK_ROOT/logs/run.out" 2>"$TASK_ROOT/logs/run.err"
+bash "$TASK_ROOT/scripts/._run_lf.sh" >"$TASK_ROOT/logs/run.out" 2>"$TASK_ROOT/logs/run.err"
 run_rc=$?
+rm -f "$TASK_ROOT/scripts/._run_lf.sh"
 printf '%s\n' "$run_rc" > "$TASK_ROOT/logs/exit_code.txt"
 if [ -s "$TASK_ROOT/logs/run.out" ]; then tail -n 120 "$TASK_ROOT/logs/run.out"; fi
 if [ -s "$TASK_ROOT/logs/run.err" ]; then tail -n 120 "$TASK_ROOT/logs/run.err" >&2; fi

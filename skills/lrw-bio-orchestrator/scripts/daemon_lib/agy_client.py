@@ -309,7 +309,10 @@ def run_agy_agent(
             )
             if rc != 0 and resolved_effort in ("xhigh", "exhigh") and not template:
                 alt_effort = "exhigh" if resolved_effort == "xhigh" else "high"
-                alt_cmd = [alt_effort if part == resolved_effort else part for part in cmd]
+                alt_cmd = list(cmd)
+                for idx_e in range(len(alt_cmd) - 1):
+                    if alt_cmd[idx_e] == "--effort" and alt_cmd[idx_e + 1] == resolved_effort:
+                        alt_cmd[idx_e + 1] = alt_effort
                 rc, parsed_text, raw_stderr, final_result = _run_agy_stream_json_live(
                     cmd=alt_cmd,
                     stdin_bytes=stdin_bytes,
@@ -360,7 +363,10 @@ def run_agy_agent(
             # 兼容个别 CLI 版本仅接受旧档位名（仅在显式携带 --effort 且报错时降级重试一次）
             if res.returncode != 0 and resolved_effort in ("xhigh", "exhigh") and not template:
                 alt_effort = "exhigh" if resolved_effort == "xhigh" else "high"
-                alt_cmd = [alt_effort if part == resolved_effort else part for part in cmd]
+                alt_cmd = list(cmd)
+                for idx_e in range(len(alt_cmd) - 1):
+                    if alt_cmd[idx_e] == "--effort" and alt_cmd[idx_e + 1] == resolved_effort:
+                        alt_cmd[idx_e + 1] = alt_effort
                 res = subprocess.run(
                     alt_cmd,
                     input=stdin_bytes,
@@ -384,6 +390,7 @@ def run_agy_agent(
             stdout_clean = raw_stdout.strip()
             if stdout_clean:
                 print(f"[{role} 输出]\n{stdout_clean}", flush=True)
+            # 说明：纯文本 --print 模式不返回 JSON conversation_id，仅 stream-json 模式支持记录并续聊复用
             print(
                 f"[Agent 完成] role={role} | model={resolved_model} | status=SUCCESS | "
                 f"time={time.monotonic() - t0:.1f}s | chars={len(stdout_clean)}",

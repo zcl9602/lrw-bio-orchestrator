@@ -345,7 +345,6 @@ export PATH="$PATH$SEARCH_BINS"
 for tool in {q_tools}; do
     hit=$(command -v "$tool" 2>/dev/null | head -n 1)
     if [ -n "$hit" ] && [ -x "$hit" ]; then
-        real_hit=$(realpath "$hit" 2>/dev/null || echo "$hit")
         printf 'FOUND_BIN\\t%s\\t%s\\n' "$tool" "$hit"
     else
         printf 'ABSENT_BIN\\t%s\\n' "$tool"
@@ -372,23 +371,8 @@ done
     absent_paths: list[str] = []
 
     probe_stdout = ""
-    try:
-        run_args: dict[str, Any] = {
-            "workspace_id": ws_id,
-            "command": probe_script,
-            "background": False,
-            "timeout_sec": 90,
-        }
-        if node_mode in ("direct_compute", "single_server"):
-            run_args["force"] = "direct"
-        else:
-            # 强制走空闲计算节点两跳同步探测，绝不向 Slurm/PBS 队列乱塞探测作业
-            run_args["force"] = "cluster"
-            run_args["execution_path"] = "ssh"
-        res = bridge.call_tool("workspace_run", run_args)
-        probe_stdout = str((res.get("result") or {}).get("stdout") or "")
-    except Exception:
-        # 若所有计算节点均繁忙不可直连，降级调用登录节点轻量 workspace_env 快照获取 PATH 工具
+    if node_mode == "submit_only":
+        # submit_only 集群禁止直连计算节点 SSH，直接用轻量 workspace_env 快照避免制造必然失败的 RPC 报错
         try:
             env_snap = bridge.call_tool("workspace_env", {"workspace_id": ws_id})
             for k, v in (env_snap.get("tools") or env_snap.get("binaries") or {}).items():
@@ -396,6 +380,31 @@ done
                     found_bins[k] = v
         except Exception:
             pass
+    else:
+        try:
+            run_args: dict[str, Any] = {
+                "workspace_id": ws_id,
+                "command": probe_script,
+                "background": False,
+                "timeout_sec": 90,
+            }
+            if node_mode in ("direct_compute", "single_server"):
+                run_args["force"] = "direct"
+            else:
+                # 强制走空闲计算节点两跳同步探测，绝不向 Slurm/PBS 队列乱塞探测作业
+                run_args["force"] = "cluster"
+                run_args["execution_path"] = "ssh"
+            res = bridge.call_tool("workspace_run", run_args)
+            probe_stdout = str((res.get("result") or {}).get("stdout") or "")
+        except Exception:
+            # 若所有计算节点均繁忙不可直连，降级调用登录节点轻量 workspace_env 快照获取 PATH 工具
+            try:
+                env_snap = bridge.call_tool("workspace_env", {"workspace_id": ws_id})
+                for k, v in (env_snap.get("tools") or env_snap.get("binaries") or {}).items():
+                    if isinstance(v, str) and v.startswith("/"):
+                        found_bins[k] = v
+            except Exception:
+                pass
 
     for ln in probe_stdout.splitlines():
         parts = ln.split("\t")
@@ -447,7 +456,7 @@ def harvest_engineer_env_updates(
         top_25 = "\n".join(ep.read_text(encoding="utf-8-sig").splitlines()[:25])
         for m in re.finditer(r"^\s*([A-Z][A-Z0-9_]*)\s*=\s*[\"']([^\"'$\n]+)[\"']", top_25, re.M):
             var_name, raw_path = m.group(1), m.group(2).strip()
-            if var_name.endswith(("_BIN", "_EXEC")) and raw_path.startswith("/") and raw_path not in doc_text:
+            if var_name.endswith(("_BIN", "_EXEC")) and (raw_path.startswith("/") or re.match(r"^[A-Za-z]:[/\\]", raw_path)) and raw_path not in doc_text:
                 tool_guess = Path(raw_path).name
                 discovered.append(tool_guess)
     if not discovered:

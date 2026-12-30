@@ -107,8 +107,11 @@ def _install_from_release(bin_dir: Path, version: str) -> None:
                     fname = Path(info.filename).name
                     if fname in wanted:
                         dst = bin_dir / fname
-                        with zf.open(info) as src, open(dst, "wb") as out:
-                            shutil.copyfileobj(src, out)
+                        try:
+                            with zf.open(info) as src, open(dst, "wb") as out:
+                                shutil.copyfileobj(src, out)
+                        except PermissionError as exc:
+                            raise RuntimeError(f"写入 {dst} 失败（可能该程序正在运行被占用），请先关闭/停用对应 MCP 进程后重试 --force。") from exc
                         installed.add(fname)
                         print(f"[installed] {dst}")
         else:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import shlex
 import shutil
 import subprocess
@@ -12,6 +11,7 @@ from pathlib import Path
 
 from .core import (
     IS_WINDOWS,
+    find_real_bash,
     now_iso,
     read_text_utf8,
     write_text_utf8_lf,
@@ -25,6 +25,22 @@ from .state import (
     is_local_pid_alive,
     list_clean_script_files,
 )
+
+
+def upload_scripts_tree(bridge: LrwMcpBridge, ws_id: str, rel_dir: str, scripts_dir: Path) -> None:
+    """逐文件上传 scripts/* 至远端对应目录（共享助手，消除重复循环）。"""
+    for local_f in list_clean_script_files(scripts_dir):
+        rel_in_scripts = local_f.relative_to(scripts_dir).as_posix()
+        bridge.call_tool(
+            "workspace_write_file",
+            {
+                "workspace_id": ws_id,
+                "relative_path": f"{rel_dir}/scripts/{rel_in_scripts}",
+                "local_path": str(local_f.resolve()),
+                "transport": "auto",
+                "timeout_sec": 300,
+            },
+        )
 
 
 def launch_local_job(task_dir: Path, target: dict[str, Any]) -> dict[str, Any]:
@@ -54,9 +70,9 @@ def launch_local_job(task_dir: Path, target: dict[str, Any]) -> dict[str, Any]:
         pwsh = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
         inner_cmd = [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(entry_path.resolve())]
     else:
-        bash_bin = shutil.which("bash")
+        bash_bin = find_real_bash()
         if not bash_bin:
-            raise RuntimeError("本地未找到 bash，无法执行 scripts/run.sh")
+            raise RuntimeError("本地未找到真实可用的 bash（已跳过 WSL 占位符），无法执行 scripts/run.sh")
         inner_cmd = [bash_bin, str(entry_path.resolve())]
 
     runner_code = (
@@ -156,18 +172,7 @@ def launch_lrw_job(
     scripts_dir = task_dir / "scripts"
 
     # 1. 逐文件原子上传 scripts/*
-    for local_f in list_clean_script_files(scripts_dir):
-        rel_in_scripts = local_f.relative_to(scripts_dir).as_posix()
-        bridge.call_tool(
-            "workspace_write_file",
-            {
-                "workspace_id": ws_id,
-                "relative_path": f"{rel_dir}/scripts/{rel_in_scripts}",
-                "local_path": str(local_f.resolve()),
-                "transport": "auto",
-                "timeout_sec": 300,
-            },
-        )
+    upload_scripts_tree(bridge, ws_id, rel_dir, scripts_dir)
 
     # 2. 生成并上传带远端 SHA256 复核 + 实地路径预检 + 完成自动探针的包装入口 ._daemon_entry.sh
     run_sh_text = (scripts_dir / "run.sh").read_text(encoding="utf-8-sig")
@@ -275,18 +280,7 @@ def launch_lrw_array_job(
         raise RuntimeError(f"scripts/{cmd_rel} 过滤空行与注释后为空，拒绝提交空阵列。")
 
     # 1. 逐文件上传 scripts/*（保留 SHA256 一致性校验）
-    for local_f in list_clean_script_files(scripts_dir):
-        rel_in_scripts = local_f.relative_to(scripts_dir).as_posix()
-        bridge.call_tool(
-            "workspace_write_file",
-            {
-                "workspace_id": ws_id,
-                "relative_path": f"{rel_dir}/scripts/{rel_in_scripts}",
-                "local_path": str(local_f.resolve()),
-                "transport": "auto",
-                "timeout_sec": 300,
-            },
-        )
+    upload_scripts_tree(bridge, ws_id, rel_dir, scripts_dir)
 
     # 2. 构建符合 workspace_submit schema 的 batch 参数并正式提交
     batch = _filter_batch_options(target.get("batch"))

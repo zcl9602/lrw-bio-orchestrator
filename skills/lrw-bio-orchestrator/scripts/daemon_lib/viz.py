@@ -7,15 +7,18 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from .agy_client import run_agy_agent
+from .backends import query_lrw_job_once
 from .core import (
     AGY_EXHIGH_FLAG,
     MODEL_VISUAL_DESIGNER,
     SCRIPT_ROOT,
     _is_helium_model,
     decode_bytes_safe,
+    find_real_bash,
     now_iso,
     read_text_utf8,
     resolve_dir_default,
@@ -26,6 +29,7 @@ from .core import (
 from .mcp_bridge import LrwMcpBridge
 from .state import (
     build_effective_target,
+    derive_default_jobname,
     list_clean_script_files,
     load_watch_state,
     parse_spec_header,
@@ -214,8 +218,8 @@ def run_visual_designer_workflow(
             viz_cmd = [sys.executable, str((scripts_dir / "viz_run.py").resolve())]
         elif (scripts_dir / "viz_run.R").is_file() and shutil.which("Rscript"):
             viz_cmd = [shutil.which("Rscript") or "Rscript", str((scripts_dir / "viz_run.R").resolve())]
-        elif (scripts_dir / "viz_run.sh").is_file() and shutil.which("bash"):
-            viz_cmd = [shutil.which("bash") or "bash", str((scripts_dir / "viz_run.sh").resolve())]
+        elif (scripts_dir / "viz_run.sh").is_file() and find_real_bash():
+            viz_cmd = [find_real_bash() or "bash", str((scripts_dir / "viz_run.sh").resolve())]
         if viz_cmd:
             vres = subprocess.run(viz_cmd, cwd=work_dir, env=utf8_child_env(), capture_output=True, text=False)
             if vres.returncode != 0:
@@ -237,9 +241,10 @@ def run_visual_designer_workflow(
             rel_dir = target["work_subdir"].strip("/")
             viz_files = [p for p in list_clean_script_files(scripts_dir) if p.name.startswith("viz_")]
             for vf in viz_files:
+                rel_vf = vf.relative_to(scripts_dir).as_posix()
                 bridge.call_tool("workspace_write_file", {
                     "workspace_id": ws_id,
-                    "relative_path": f"{rel_dir}/scripts/{vf.name}",
+                    "relative_path": f"{rel_dir}/scripts/{rel_vf}",
                     "local_path": str(vf.resolve()),
                     "transport": "auto",
                 })
@@ -248,32 +253,83 @@ def run_visual_designer_workflow(
                 abs_rdir = f"{r_root}/{rel_dir}" if r_root else rel_dir
                 list_marker = "LRW_FIG_FILE:"
                 v_cmd = (
-                    f"cd {shlex.quote(abs_rdir)} && mkdir -p results/figures && "
+                    f"cd {shlex.quote(abs_rdir)} && mkdir -p results/figures logs && "
                     f"export PYTHONUTF8=1 PYTHONIOENCODING=utf-8 && "
-                    f"LC_ALL=C awk 'NR==1{{sub(/^\\357\\273\\277/,\"\")}} {{sub(/\\r$/,\"\"); print}}' scripts/viz_run.sh > logs/._viz_lf.sh && "
-                    f"bash logs/._viz_lf.sh && "
-                    f"find results/figures -maxdepth 2 -type f | while IFS= read -r ff; do echo '{list_marker}'\"$ff\"; done"
+                    f"LC_ALL=C awk 'NR==1{{sub(/^\\357\\273\\277/,\"\")}} {{sub(/\\r$/,\"\"); print}}' scripts/viz_run.sh > scripts/._viz_lf.sh && "
+                    f"bash scripts/._viz_lf.sh; vrc=$?; rm -f scripts/._viz_lf.sh; [ \"$vrc\" -eq 0 ] || exit \"$vrc\"; "
+                    f"find results/figures -maxdepth 2 -type f | sort | while IFS= read -r ff; do echo '{list_marker}'\"$ff\"; done"
                 )
                 node_mode = str(ws_info.get("node_execution_mode") or "submit_only")
-                r_args: dict[str, Any] = {"workspace_id": ws_id, "command": v_cmd, "background": False, "timeout_sec": 300}
+                r_args: dict[str, Any] = {"workspace_id": ws_id, "command": v_cmd, "timeout_sec": 300}
                 if node_mode in ("direct_compute", "single_server"):
                     r_args["force"] = "direct"
+                    r_args["background"] = False
+                elif node_mode == "submit_only":
+                    r_args["force"] = "cluster"
+                    r_args["execution_path"] = "submit"
+                    r_args["batch"] = {
+                        "cpu": 1,
+                        "jobname": derive_default_jobname(task_dir, scheduler=ws_info.get("scheduler"), prefix="viz_"),
+                    }
                 else:
                     r_args["force"] = "cluster"
+                    r_args["background"] = False
                 vres = bridge.call_tool("workspace_run", r_args)
-                vout = str((vres.get("result") or {}).get("stdout") or "")
+                vout = ""
+                v_rc = (vres.get("result") or {}).get("exit_code")
+                if vres.get("job_id") or vres.get("task_id"):
+                    rec: dict[str, Any] = (
+                        {"backend": "lrw", "handle_type": "scheduler_job", "workspace_id": ws_id, "job_id": str(vres["job_id"])}
+                        if vres.get("job_id")
+                        else {"backend": "lrw", "handle_type": "ssh_task", "workspace_id": ws_id, "task_id": str(vres["task_id"])}
+                    )
+                    waited, unknowns = 0, 0
+                    while True:
+                        snap = query_lrw_job_once(bridge, rec, tail_lines=120)
+                        if snap.get("done"):
+                            v_rc = snap.get("exit_code")
+                            vout = str(snap.get("stdout_tail") or "")
+                            if v_rc not in (0, None):
+                                print(f"[远程美工告警] 绘图任务退出码={v_rc}:\n{snap.get('stderr_tail', '')}")
+                            break
+                        if snap.get("unknown"):
+                            unknowns += 1
+                            if unknowns >= 3:
+                                print(f"[远程美工告警] 绘图任务连续 3 次状态 unknown，跳过自动拉回 ({rec})")
+                                break
+                        else:
+                            unknowns = 0
+                        if waited >= 1800:
+                            print(f"[远程美工告警] 绘图任务等待超时 (1800s)，跳过自动拉回 ({rec})")
+                            break
+                        time.sleep(15)
+                        waited += 15
+                else:
+                    vout = str((vres.get("result") or {}).get("stdout") or "")
+                    if v_rc not in (0, None):
+                        print(f"[远程美工告警] 绘图脚本退出码={v_rc}:\n{(vres.get('result') or {}).get('stderr', '')[:800]}")
+
+                downloaded = 0
                 for ln in vout.splitlines():
                     if ln.startswith(list_marker):
-                        r_rel = f"{rel_dir}/{ln[len(list_marker):].strip()}"
-                        fname = Path(r_rel).name
-                        bridge.call_tool("workspace_download_file", {
-                            "workspace_id": ws_id,
-                            "root": "work",
-                            "relative_path": r_rel,
-                            "local_path": str((viz_notes_out.parent / fname).resolve()),
-                            "transport": "auto",
-                        })
-                print(f"[远程美工出图并回传完成] 图表已拉回本地: {viz_notes_out.parent}")
+                        fig_rel = ln[len(list_marker):].strip().replace("\\", "/")
+                        r_rel = f"{rel_dir}/{fig_rel}"
+                        sub_rel = fig_rel[len("results/figures/"):] if fig_rel.startswith("results/figures/") else Path(fig_rel).name
+                        local_dst = (viz_notes_out.parent / sub_rel).resolve()
+                        if viz_notes_out.parent.resolve() in local_dst.parents or local_dst.parent == viz_notes_out.parent.resolve():
+                            local_dst.parent.mkdir(parents=True, exist_ok=True)
+                            bridge.call_tool("workspace_download_file", {
+                                "workspace_id": ws_id,
+                                "root": "work",
+                                "relative_path": r_rel,
+                                "local_path": str(local_dst),
+                                "transport": "auto",
+                            })
+                            downloaded += 1
+                if downloaded:
+                    print(f"[远程美工出图并回传完成] 已拉回 {downloaded} 个文件至本地: {viz_notes_out.parent}")
+                else:
+                    print(f"[远程美工告警] 未检测到可拉回的图表文件（v_rc={v_rc}），请核查远端 {rel_dir}/results/figures/")
         finally:
             if own_bridge and bridge is not None:
                 bridge.close()

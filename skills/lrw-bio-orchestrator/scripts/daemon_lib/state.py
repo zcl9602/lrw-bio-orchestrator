@@ -261,8 +261,10 @@ def parse_spec_header(spec_file: Path) -> dict[str, str]:
         "PBS_FLAVOR",
     }
     meta: dict[str, str] = {}
-    for line in spec_file.read_text(encoding="utf-8-sig").splitlines()[:20]:
+    for line in spec_file.read_text(encoding="utf-8-sig").splitlines()[:40]:
         stripped = line.strip().lstrip("-*").strip()
+        if stripped.startswith("## "):
+            break
         if ":" not in stripped:
             continue
         k, v = stripped.split(":", 1)

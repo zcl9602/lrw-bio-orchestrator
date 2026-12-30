@@ -16,6 +16,7 @@ from .core import (
     DEFAULT_POLL_LRW_SEC,
     _is_helium_model,
     discover_lrw_mcp_binary,
+    find_real_bash,
     now_iso,
     resolve_agy_model_and_effort,
     resolve_dir_default,
@@ -97,6 +98,8 @@ def cmd_debate(args: argparse.Namespace) -> None:
         expected_output_file=spec_file,
     )
 
+    if not spec_file.is_file() or not spec_file.read_text(encoding="utf-8-sig").strip():
+        raise RuntimeError(f"架构师本轮未产出有效文本（未生成 {spec_file}），请重试 debate。")
     first = read_first_status_line(spec_file)
     if first.startswith(("STATUS: DEBATE", "NEED_DEBATE:", "NEED_HUMAN:")):
         body = spec_file.read_text(encoding="utf-8-sig").strip()
@@ -232,7 +235,7 @@ def cmd_workspaces(args: argparse.Namespace) -> None:
     print(f"  操作系统          : {platform.system()} ({platform.machine()})")
     print(f"  Python 解释器     : {sys.executable}")
     print(f"  标准流编码        : stdout={getattr(sys.stdout, 'encoding', None)}, stderr={getattr(sys.stderr, 'encoding', None)}")
-    print(f"  本地 Bash         : {shutil.which('bash') or '(未检测到，本地模式请使用 run.py 或 run.ps1)'}")
+    print(f"  本地 Bash         : {find_real_bash() or '(未检测到真实 Bash，已跳过 WSL 占位符；本地模式请使用 run.py 或 run.ps1)'}")
     print(f"  AGY CLI           : {agy_found or f'(未在 PATH 检测到 {args.agy_bin}，可通过 --agy-bin 指定)'}")
     arch_id, _ = resolve_agy_model_and_effort(args.architect_model, "high")
     eng_id, _ = resolve_agy_model_and_effort(args.engineer_model, AGY_EXHIGH_FLAG if _is_helium_model(args.engineer_model) else "medium")
@@ -347,6 +350,12 @@ def cmd_watch_array(args: argparse.Namespace) -> None:
         "commands_file": "commands.txt",
         "batch": {},
     }
+    if post_action == "resume" and str(effective_target.get("lrw_route") or "").lower() == "array":
+        raise RuntimeError(
+            "安全拦截：当前任务目标路由仍为 LRW_ROUTE=array；"
+            "watch-array --post-action resume 会导致刚完成的阵列被重复提交一次。"
+            "请改用 --post-action audit，或先在 01_spec.md / job_watch.json 中将后续阶段切换为 submit/auto。"
+        )
 
     with LrwMcpBridge(args.mcp_bin) as bridge:
         ws_info = bridge.ensure_workspace_ready(str(ws_target), allow_login_popup=True)

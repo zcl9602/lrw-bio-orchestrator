@@ -223,6 +223,9 @@ def main() -> None:
                     items = bridge.list_workspaces_detailed()
                     if not items:
                         raise RuntimeError("尚未注册任何 lrworkspace 远程工作区")
+                    if len(items) > 1:
+                        avail = ", ".join(str(w.get("name") or w.get("workspace_id")) for w in items)
+                        raise RuntimeError(f"检测到多个远程工作区，请通过 --workspace 显式指定: {avail}")
                     ws_target = str(items[0].get("name") or items[0].get("workspace_id"))
                 winfo = bridge.ensure_workspace_ready(ws_target, allow_login_popup=True)
                 doc_p = resolve_server_doc_path(sdir, str(winfo.get("name") or ws_target), "lrw")

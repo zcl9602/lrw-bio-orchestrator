@@ -148,18 +148,36 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                     expected_output_file=spec_file,
                 )
 
-                probe_req = parse_need_env_probe(spec_file.read_text(encoding="utf-8-sig"))
+                probe_req = parse_need_env_probe(spec_file.read_text(encoding="utf-8-sig")) if spec_file.is_file() else None
                 if not probe_req or probe_round == 3:
                     break
                 req_tools, req_paths = probe_req
                 print(f"[架构师自主环境补探] 自动上机核查软件={req_tools}, 路径={req_paths} ...")
                 spec_file.unlink(missing_ok=True)
-                if pre_backend == "lrw" or pre_ws:
+                # 若命令行未显式指定，尝试从 00_request.md 识别是否指向远程 lrw 工作区，避免误探本机
+                eff_probe_backend = pre_backend
+                eff_probe_ws = pre_ws
+                if not eff_probe_backend and not eff_probe_ws and req_file.is_file():
+                    req_txt = read_text_utf8(req_file, lossy=True)
+                    if "lrw" in req_txt.lower():
+                        import re as _re
+                        m_ws = _re.search(r"lrw\s*[（(]\s*([A-Za-z0-9_.-]+)\s*[)）]", req_txt, _re.I)
+                        if m_ws:
+                            eff_probe_backend = "lrw"
+                            eff_probe_ws = m_ws.group(1)
+                if eff_probe_backend == "lrw" or eff_probe_ws:
                     if bridge is None:
                         bridge = LrwMcpBridge(args.mcp_bin)
-                    if not ws_info and pre_ws:
-                        ws_info = bridge.ensure_workspace_ready(str(pre_ws), allow_login_popup=True)
-                    ws_doc_name = cli_overrides.get("server_doc") or str(ws_info.get("name") or pre_ws or "hpc_lrw")
+                    if not ws_info and eff_probe_ws:
+                        ws_info = bridge.ensure_workspace_ready(str(eff_probe_ws), allow_login_popup=True)
+                    if not ws_info:
+                        all_ws = bridge.list_workspaces_detailed()
+                        if len(all_ws) == 1:
+                            ws_info = bridge.ensure_workspace_ready(str(all_ws[0].get("name") or all_ws[0].get("workspace_id")), allow_login_popup=True)
+                        else:
+                            print("[环境补探告警] 00_request.md 未明确唯一远程工作区，跳过误探本机；请传入 --workspace <名称>。")
+                            continue
+                    ws_doc_name = cli_overrides.get("server_doc") or str(ws_info.get("name") or eff_probe_ws or "hpc_lrw")
                     rdoc = resolve_server_doc_path(servers_dir, ws_doc_name, "lrw")
                     auto_probe_lrw_environment(bridge, ws_info, rdoc, extra_tools=req_tools, extra_paths=req_paths)
                 else:
@@ -244,6 +262,9 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                 expected_output_file=spec_file,
             )
 
+        if not spec_file.is_file() or not spec_file.read_text(encoding="utf-8-sig").strip():
+            raise RuntimeError(f"架构师未产出有效的立项规格书: {spec_file}（可能模型返回为空，请检查后重试）")
+
         spec_meta = parse_spec_header(spec_file)
         target = build_effective_target(task_dir, spec_meta, cli_overrides, watch.get("target"))
         server_doc = resolve_server_doc_path(servers_dir, target["server_doc"], target["backend"])
@@ -315,12 +336,15 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                 if verdict == "STATUS: PASS":
                     if (task_dir / "02_audit_result.md").is_file():
                         record_plugin_feedback_if_flagged(task_dir, "result_auditor", read_text_utf8(task_dir / "02_audit_result.md", lossy=True))
+                    harvest_engineer_env_updates(scripts_dir, server_doc, target, bridge, ws_info)
+                    if getattr(args, "with_viz", False):
+                        run_visual_designer_workflow(task_dir=task_dir, args=args, bridge=bridge, ws_info=ws_info)
                     print_plugin_feedback_reminder(task_dir)
                     return
                 if verdict == "STATUS: ESCALATE_ARCHITECT":
-                    if (task_dir / "02_audit_result.md").is_file():
-                        record_plugin_feedback_if_flagged(task_dir, "result_auditor", read_text_utf8(task_dir / "02_audit_result.md", lossy=True))
-                    watch["phase"] = "ESCALATED"
+                    audit_txt = read_text_utf8(task_dir / "02_audit_result.md", lossy=True) if (task_dir / "02_audit_result.md").is_file() else "(结果审核员未生成有效验收文件)"
+                    record_plugin_feedback_if_flagged(task_dir, "result_auditor", audit_txt)
+                    watch["phase"] = "ESCALATED_DATA_ANOMALY"
                     save_watch_state(task_dir, watch)
                     run_agy_agent(
                         role="architect_diagnose",
@@ -330,7 +354,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                         instruction=(
                             "MODE = DIAGNOSE\n结果审核员上报真实生物学数据异常，请输出 03_escalation.md。\n\n"
                             f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig')}\n\n"
-                            f"=== 02_audit_result.md ===\n{(task_dir / '02_audit_result.md').read_text(encoding='utf-8-sig')}"
+                            f"=== 02_audit_result.md ===\n{audit_txt}"
                         ),
                         task_dir=task_dir,
                         agy_bin=args.agy_bin,
@@ -552,15 +576,16 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                 if not approved:
                     watch["phase"] = "ESCALATED_STATIC_REVIEW"
                     save_watch_state(task_dir, watch)
+                    rev_txt = read_text_utf8(review_code_file, lossy=True) if review_code_file.is_file() else f"(未生成 state/review_code.md；最后一次反馈：{feedback_context[:1500]})"
                     run_agy_agent(
                         role="architect_diagnose",
                         model=getattr(args, "architect_model", MODEL_ARCHITECT),
                         thinking="high",
                         system_prompt_file=resolve_role_prompt_file(prompts_dir, "architect"),
                         instruction=(
-                            "MODE = DIAGNOSE\n脚本连续多次未通过静态代码审核，请读取以下审核记录诊断是否方案冲突，输出 03_escalation.md。\n\n"
+                            "MODE = DIAGNOSE\n脚本连续多次未通过静态代码审核或前置自测，请读取以下记录诊断是否方案冲突，输出 03_escalation.md。\n\n"
                             f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig')}\n\n"
-                            f"=== state/review_code.md ===\n{review_code_file.read_text(encoding='utf-8-sig')}"
+                            f"=== state/review_code.md ===\n{rev_txt}"
                         ),
                         task_dir=task_dir,
                         agy_bin=args.agy_bin,
@@ -640,8 +665,8 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                 print_plugin_feedback_reminder(task_dir)
                 return
             if verdict == "STATUS: ESCALATE_ARCHITECT":
-                if (task_dir / "02_audit_result.md").is_file():
-                    record_plugin_feedback_if_flagged(task_dir, "result_auditor", read_text_utf8(task_dir / "02_audit_result.md", lossy=True))
+                audit_txt = read_text_utf8(task_dir / "02_audit_result.md", lossy=True) if (task_dir / "02_audit_result.md").is_file() else "(结果审核员未生成有效验收文件)"
+                record_plugin_feedback_if_flagged(task_dir, "result_auditor", audit_txt)
                 watch["phase"] = "ESCALATED_DATA_ANOMALY"
                 save_watch_state(task_dir, watch)
                 print("[生物学数据异常] 停止盲目重跑，移交架构师输出 03_escalation.md...")
@@ -653,7 +678,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                     instruction=(
                         "MODE = DIAGNOSE\n结果审核员发现真实生物学数据异常，请输出 03_escalation.md 供研究者拍板。\n\n"
                         f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig')}\n\n"
-                        f"=== 02_audit_result.md ===\n{(task_dir / '02_audit_result.md').read_text(encoding='utf-8-sig')}"
+                        f"=== 02_audit_result.md ===\n{audit_txt}"
                     ),
                     task_dir=task_dir,
                     agy_bin=args.agy_bin,
