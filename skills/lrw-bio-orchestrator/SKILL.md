@@ -36,7 +36,8 @@ description: >-
    - **定稿后代码问题免打扰**：方案一旦在首轮讨论确定，后续因纯代码/工程问题（不改变科学问题、分组、核心阈值或输入输出契约）需要架构师时，由架构师自行拍板推进，不再拉起用户讨论（仅发 `[摘要]`）；涉及科学契约变更或真实数据异常时才交回用户；
    - 若返回 `NEED_ENV_PROBE`：跑一次 `daemon_runner.py probe-env ...`，再把结果回传给该 subagent；
    - 只有双方充分讨论确认并收到正式 `01_spec.md` 后，才落盘到 `<任务目录>/01_spec.md`（同步留一份 `00_request.md`，并清理已定稿的临时草稿 `01_method_draft.md`，确保唯一权威蓝图）。
-2. **第二步交由守护脚本接管执行（含跑后对账与 1 页 `PROJECT_MAP.md` 自动维护）**：写入 `<任务目录>/01_spec.md` 后直接加 `--skip-architect` 调用 `daemon_runner.py run`（避免重复跑立项），由脚本自动走写码 → 实际环境极小数据 `smoke_test`（`lrw` 自动上传至远端计算节点/服务器执行） → 异构审码 → 哈希锁 → 执行监控 → 结果终审（`PASS` 后自动写入含「实际执行 vs 原方案对账」与实际执行命令摘要的 `README.md`，并自动更新项目根目录唯一的 1 页 `PROJECT_MAP.md`） → 可选出图。
+2. **第二步交由守护脚本接管执行（含跑后对账与 1 页 `PROJECT_MAP.md` 自动维护）**：写入 `<任务目录>/01_spec.md` 后直接加 `--skip-architect` 调用 `python -u .../daemon_runner.py run`（避免重复跑立项），由脚本自动走写码 → 实际环境极小数据 `smoke_test`（`lrw` 自动上传至远端计算节点/服务器执行） → 异构审码 → 哈希锁 → 执行监控 → 结果终审（`PASS` 后自动写入含「实际执行 vs 原方案对账」与实际执行命令摘要的 `README.md`，并自动更新项目根目录唯一的 1 页 `PROJECT_MAP.md`） → 可选出图。
+   - **严禁屏蔽实时输出**：启动 `daemon_runner.py` 时**禁止**套 `nohup ... > log 2>&1 &` 再用 `tail -f /dev/null` 等待（会吞掉实时进度流，让界面看起来像卡死）。直接前台运行 `python -u daemon_runner.py ...` 让后台任务窗口实时刷出进度；如确需额外留存日志文件，使用 `2>&1 | tee <log>`（或 `tail --pid="$DPID" -f <log>`），严禁监听 `/dev/null`。
 3. **长任务必须按份串行闭环**：若架构师将长任务拆成 `N` 份（如 `01_<stage>/`、`02_<stage>/`…），主对话**一次只推进当前一份**（写脚本 → 实际环境极小数据 `smoke_test` → 审核 → 运行 → 验收归档）。等当前份拿到 `PASS` 并归档（自动刷新 `PROJECT_MAP.md`）后，再把实际产出摘要与 `PROJECT_MAP.md` 路径传给同一个 `bio-architect` subagent 签发下一份 `01_spec.md`；禁止提前批量写完所有阶段脚本或一次全链提交。
 
 ## `00_request.md` 最小模板

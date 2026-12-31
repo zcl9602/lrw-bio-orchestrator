@@ -2,93 +2,103 @@
   <img src="assets/logo.svg" width="96" alt="LRW Bio Orchestrator Logo" />
 </p>
 
-# LRW Bio Orchestrator Plugin
+# LRW Bio Orchestrator
 
-将多异构 Agent 生信编排工作流（`lrw-bio-orchestrator`）与远程 SSH/Slurm/PBS 执行底座（`lrworkspace`）打包为一个可直接复用的 Antigravity 插件。
+一个给 Antigravity 用的生信分析编排插件，自带远程集群工具 [lrworkspace](https://github.com/zcl9602/lrworkspace)（支持本机、远程 SSH 计算节点以及 Slurm / PBS 调度集群）。
 
-## 包含内容
+做这个插件的初衷很简单：让 AI 帮着写生信代码、上集群跑任务、看结果的时候，**别变成黑盒**——先跟人把方法和参数聊清楚再写脚本，写完先拿小数据在真实环境试跑，换另一个模型审完代码再提交，跑完自动核对“实际执行的命令和原方案一不一样”，顺便帮你把整个项目的进度记在一页纸上。
 
-- **5 个异构角色（`agents/`）**：
-  - `bio-architect`（`Neon High`）：多轮交互式方案讨论/学术争辩、自主环境探测、长任务拆分、熔断诊断。
-  - `bio-engineer`（`Helium xhigh`）：极简平铺脚本实现、并发多线程预算、交审前实际运行环境极小数据 `smoke_test`（保留 `state/smoke_test/` 方便复测）。
-  - `bio-code-reviewer`（`Neon Medium/High`）：跨底座异构审码，检查坐标/吞错/并行/流程冗余优化与 `smoke_test` 证据。
-  - `bio-result-auditor`（`Neon High`）：物理完整性探针 + 生物学合理性单轮终审与归档摘要。
-  - `bio-visual-designer`（`Helium xhigh`）：多方案 CNS 顶刊风格出图与本地可演进审美手册（`visual-memory/`）。
-- **零 Token 守护编排器（`skills/lrw-bio-orchestrator/scripts/daemon_runner.py` + `daemon_lib/`）**：
-  - 已按职责拆分为多个 `<= 1000` 行的独立模块（`core`、`mcp_bridge`、`state`、`env_probe`、`project_map`、`smoke_remote`、`agy_client`、`backends`、`viz`、`workflow_helpers`、`workflow`、`commands`），对外保持 `daemon_runner.py` 单一 CLI 入口不变。
-  - 串联两段过审可读蓝图 → 写码 → 实际环境 `smoke_test` → 异构审码 → SHA256 上锁 → 提交监控 → 探针终审（含跑后对账与 1 页 `PROJECT_MAP.md` 自动更新） → 可选出图。
-  - 支持 `local` / `lrw` 双后端、会话复用增量续聊（失败自动回退新会话）、`stream-json` 终端实时输出、Slurm/PBS 作业阵列原生提交（`--lrw-route array`）与附着监控（`watch-array`）。
-- **`lrworkspace`（Git submodule + MCP 配置）**：
-  - 通过 `.gitmodules` 关联公开仓库 [lrworkspace](https://github.com/zcl9602/lrworkspace)（不把平台相关大体积二进制直接塞进仓库）。
-  - 提供跨平台安装脚本 `scripts/install_lrw.py` 与 `mcp_config.json`（服务名 `lrw-bio-orchestrator_lrworkspace`，避免与用户已有全局 `lrworkspace` 冲突）。
+## 工作流程
 
-## 前置依赖
+插件把一次分析拆成 5 个分工明确的角色（位于 `agents/`），由 `skills/lrw-bio-orchestrator/scripts/daemon_runner.py` 串联起来：
+
+1. **先讨论再定稿（`bio-architect`）**
+   不直接写代码。先核对分析目标、数据前提、哪些暂时不做，再给出一份能在编辑器里直接读的方法蓝图草稿（`01_method_draft.md`），写清输入输出表、每步用什么软件或脚本、关键参数为什么这么定、预期命令长什么样。等你确认后定稿为 `01_spec.md`；多阶段长任务会按阶段拆开，跑完一段验收通过再定下一段。
+2. **写脚本 + 真实环境小数据试跑（`bio-engineer`）**
+   按 `01_spec.md` 写直白平铺的脚本（路径、软件、线程和阈值统一写在文件开头），不支持 `conda activate` 或乱猜路径。提交审码前，先在目标运行环境用极小数据跑通 `smoke_test`，确认路径、表头、ID 匹配和输出格式没问题。
+3. **换模型审代码 + 锁哈希（`bio-code-reviewer`）**
+   用不同底座的模型单独读代码，重点查 0/1-based 坐标错位、静默吞错、脚本规范，以及假并发、线程风暴、明显 I/O 浪费这类性能问题。通过后计算 `scripts/` 的 SHA256 上锁，上集群运行前还会再校验一次，确保跑的代码和审过的一致。
+4. **后台守着跑 + 结果验收与对账（`daemon_runner.py` + `bio-result-auditor`）**
+   提交任务后由 Python 守护进程在后台盯状态，**等待运行期间不消耗模型额度**。任务结束后自动抽检产出文件大小、`.gz` 完整性、行数分布和抽样内容，再由结果审核员核验：
+   - 发现是代码问题（缺文件、空表、ID 没对上）就自动打回重修；
+   - 发现是真实生物学数据异常就停下来报给架构师和你决定，不强行改参数凑结果；
+   - 验收通过后生成任务 `README.md`（包含“实际执行 vs 原方案对账”和实际跑过的参数/命令摘录），同时自动更新项目根目录唯一的 1 页 `PROJECT_MAP.md`，方便随时把握整个课题的进展。
+5. **（可选）绘图与审美记录（`bio-visual-designer`）**
+   结果通过后可按需生成几套候选图表方案；你的配色、版式或避坑要求会记在本地 `visual-memory/` 里，后续画图直接沿用。
+
+## 环境要求
 
 - Python `3.10+`
-- Antigravity（以及可调用的 `agy` CLI，用于 `daemon_runner.py` 拉起独立角色进程）
-- （可选）仅当需要 `--from-source` 自行编译 `lrworkspace` 时才需要 Rust Toolchain（`cargo`）；默认直接下载 GitHub Releases 预编译包，无需 Rust。
+- Antigravity 以及可用的 `agy` CLI
+- （可选）只有在使用 `--from-source` 从源码编译 `lrworkspace` 时才需要 Rust（`cargo`）；默认直接下载 GitHub Releases 预编译包。
 
-## 快速安装
+## 安装步骤
 
-### 1. 获取仓库（含 `lrworkspace` 子模块）
+### 1. 克隆仓库
 
 ```bash
 git clone --recursive https://github.com/zcl9602/lrw-bio-orchestrator.git
 cd lrw-bio-orchestrator
 ```
 
-### 2. 安装 `lrworkspace-mcp` 与 `rw` CLI
+### 2. 安装 `lrworkspace-mcp` 和 `rw`
 
 ```bash
-# 仅检查当前环境
+# 检查当前环境
 python scripts/install_lrw.py --check
 
-# 自动安装（默认从 GitHub Releases 下载对应平台预编译包并校验 SHA256，安装到 ~/.local/bin）
+# 自动下载对应平台的预编译包、校验 SHA256 并安装到 ~/.local/bin
 python scripts/install_lrw.py
 
-# 若需自行从 lrworkspace/ 子模块源码编译
+# 如需从子模块源码自行编译
 python scripts/install_lrw.py --from-source --init-submodule
 ```
 
-确保 `~/.local/bin`（Windows 为 `%USERPROFILE%\.local\bin`）在你的 `PATH` 中，并确认 `lrworkspace-mcp --version` 正常输出。
+确认 `~/.local/bin`（Windows 为 `%USERPROFILE%\.local\bin`）已在 `PATH` 中，且 `lrworkspace-mcp --version` 能正常输出版本号。
 
-### 3. 安装为 Antigravity 插件
+### 3. 启用为 Antigravity 插件
 
-将本仓库目录（或软链接，**不要覆盖已有目录**）放到：
-- 全局插件目录：`~/.gemini/config/plugins/lrw-bio-orchestrator`（Windows：`%USERPROFILE%\.gemini\config\plugins\lrw-bio-orchestrator`）
-- 或工作区插件目录：`<workspace>/.agents/plugins/lrw-bio-orchestrator`
+把本仓库放到 Antigravity 插件目录（或建立软链接，**注意不要覆盖已有目录**）：
+- 全局目录：`~/.gemini/config/plugins/lrw-bio-orchestrator`（Windows：`%USERPROFILE%\.gemini\config\plugins\lrw-bio-orchestrator`）
+- 或单个工作区：`<workspace>/.agents/plugins/lrw-bio-orchestrator`
 
-> **提示**：如果你已在全局 `mcp_config.json` 中单独配置了 `lrworkspace` MCP，启用本插件后可按需停用其中一个，避免同时挂载两份相同的 `lrworkspace` 工具列表。
+> 如果你已经在全局 `mcp_config.json` 里单独配过 `lrworkspace`，启用本插件后可以停用其中一份，避免工具列表重复。
 
-### 4. 配置你自己的远程工作区（不会进入 Git）
+### 4. 添加你自己的远程工作区
 
-使用 `rw init` 或通过 MCP `workspace_login` 注册你自己的 SSH/HPC 工作区。`skills/lrw-bio-orchestrator/servers/*.md` 环境档案由守护脚本首次运行时**自动探测生成**，并已在 `.gitignore` 中排除；参考模板见 `skills/lrw-bio-orchestrator/servers/cluster.md.template` 与 `local.md.template`。
+用 `rw init` 或通过 MCP 的 `workspace_login` 配置你自己的 SSH / 集群工作区。服务器上的软件路径档案（`skills/lrw-bio-orchestrator/servers/*.md`）会在首次运行时**自动探测生成**，不需要手写，且已在 `.gitignore` 中排除（参考格式见同目录的 `cluster.md.template` 和 `local.md.template`）。
 
 ## 常用命令
 
 ```bash
 runner="skills/lrw-bio-orchestrator/scripts/daemon_runner.py"
 
-# 检查本地与远程工作区
-python "$runner" workspaces
+# 查看本机环境与已注册的远程工作区
+python -u "$runner" workspaces
 
-# 已有 01_spec.md 时交由守护闭环执行（提交后持续零 Token 监控直至验收归档）
-python "$runner" run <task_dir> --skip-architect --backend lrw --workspace <ws_name>
+# 已有定稿 01_spec.md 时，直接启动守护闭环（提交后持续监控直至验收归档）
+python -u "$runner" run <task_dir> --skip-architect --backend lrw --workspace <ws_name>
 
-# 原生提交 workspace_submit 并行作业阵列
-python "$runner" run <task_dir> --skip-architect --backend lrw --workspace <ws_name> --lrw-route array --cpu 24 --mem 140G --maxcpu 192
+# 提交 Slurm/PBS 并行作业阵列（读取 scripts/commands.txt）
+python -u "$runner" run <task_dir> --skip-architect --backend lrw --workspace <ws_name> --lrw-route array --cpu 24 --mem 140G --maxcpu 192
 
-# 附着监控已提交的 Slurm/PBS 作业阵列
-python "$runner" watch-array <task_dir> --workspace <ws_name> --job-id <JOB_ID> --run-dir ._lrworkspace_jobs/run.<ID> --post-action resume
+# 接管监控一个已经提交的作业阵列
+python -u "$runner" watch-array <task_dir> --workspace <ws_name> --job-id <JOB_ID> --run-dir ._lrworkspace_jobs/run.<ID> --post-action resume
 
-# 断点续跑（自动把 03_escalation.md / 审码意见 / 错误日志喂回工程师）
-python "$runner" resume <task_dir> --skip-architect
+# 断点续跑（接管运行中任务，或把审码意见/报错/诊断喂回工程师继续修）
+python -u "$runner" resume <task_dir> --skip-architect
+
+# 单独查看状态或取消任务
+python -u "$runner" status <task_dir> --tail 40
+python -u "$runner" cancel <task_dir>
 ```
 
-## 隐私与安全说明
+> 启动 `daemon_runner.py` 时建议直接前台执行（配合 `python -u`）以便实时看到进度输出；不要用 `> log &` 加 `tail -f /dev/null` 把输出藏起来。如想同时保存日志，用 `2>&1 | tee <log>` 即可。
 
-- 本仓库不包含任何真实服务器主机名、用户名、工作区 UUID、本地个人路径、SSH 密钥、API Token 或 `servers/*.md` 环境档案。
+## 隐私说明
+
+仓库内不包含任何真实服务器地址、用户名、工作区 UUID、本地个人路径、SSH 密钥或环境档案。
 
 ## License
 
-MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`) — 对除 Anthropic / Claude 及其关联方与爬虫/训练管线外的所有人保留标准 MIT 使用、修改、分发与商用权限（见 [LICENSE](LICENSE)）。子模块 `lrworkspace` 同样采用 `MITNC-1.0` 许可证。
+采用 MIT + NO CLAUDE License（`MITNC-1.0`，详见 [LICENSE](LICENSE)）：除 Anthropic / Claude 及其关联方与训练管线外，保留标准 MIT 的使用、修改、分发和商用权限。子模块 `lrworkspace` 同样使用 `MITNC-1.0`。
