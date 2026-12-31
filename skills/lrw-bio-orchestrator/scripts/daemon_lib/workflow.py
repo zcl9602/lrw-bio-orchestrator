@@ -36,9 +36,16 @@ from .env_probe import (
     parse_need_env_probe,
     server_doc_needs_bootstrap,
 )
-from .gates import check_engineer_smoke_test, zero_token_pre_gate, zero_token_smoke_script_gate
 from .mcp_bridge import LrwMcpBridge
-from .smoke_remote import run_remote_smoke_test
+from .project_map import (
+    cleanup_method_draft_file,
+    load_project_map_excerpt,
+    resolve_project_map_path,
+    sync_method_draft_file,
+    update_project_map_on_escalation,
+    update_project_map_on_start,
+)
+from .smoke_remote import check_engineer_smoke_test, run_remote_smoke_test
 from .state import (
     build_effective_target,
     calc_scripts_sha256,
@@ -77,6 +84,11 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
     escalation_file = task_dir / "03_escalation.md"
 
     watch = load_watch_state(task_dir)
+    project_map_path = resolve_project_map_path(
+        task_dir,
+        explicit_path=getattr(args, "project_map", None),
+        spec_meta=parse_spec_header(spec_file) if spec_file.is_file() else None,
+    )
 
     cli_overrides: dict[str, Any] = {}
     if getattr(args, "interactive", False):
@@ -134,6 +146,8 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                     "local" if cli_overrides.get("backend") == "local" else cli_overrides.get("workspace")
                 )
                 docs_text = build_architect_env_index(servers_dir, preferred_doc=str(pref_doc) if pref_doc else None)
+                pm_excerpt = load_project_map_excerpt(project_map_path)
+                pm_block = f"\n\n{pm_excerpt}" if pm_excerpt else ""
 
                 watch["phase"] = "PLANNING"
                 save_watch_state(task_dir, watch)
@@ -145,7 +159,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                     system_prompt_file=resolve_role_prompt_file(prompts_dir, "architect"),
                     instruction=(
                         f"MODE = PLAN (环境探测轮次 {probe_round}/3)\n{hint_block}\n\n"
-                        f"=== 00_request.md ===\n{req_file.read_text(encoding='utf-8-sig')}\n\n"
+                        f"=== 00_request.md ===\n{req_file.read_text(encoding='utf-8-sig')}{pm_block}\n\n"
                         f"{docs_text}"
                     ),
                     delta_instruction=(
@@ -228,10 +242,13 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                 + f"## [架构师质疑 @ {now_iso()}]\n{arch_challenge}\n"
             )
             write_text_utf8_lf(debate_file, updated_debate)
+            draft_path = sync_method_draft_file(task_dir, arch_challenge)
             watch["phase"] = "DEBATING" if is_debate else "NEED_HUMAN"
             save_watch_state(task_dir, watch)
 
             print(f"\n================ 架构师发起质疑与争辩 ================\n{arch_challenge}\n" + "=" * 54)
+            if draft_path is not None:
+                print(f"[方法蓝图草稿已落盘] {draft_path}（建议在编辑器打开逐条审阅参数与预期命令）", flush=True)
             if not (getattr(args, "interactive", False) and sys.stdin.isatty()):
                 print(
                     f"[等待你的回应/反驳] 完整质疑已写入: {debate_file}\n"
@@ -260,8 +277,10 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
             debate_goal_note = (
                 "注意：研究者已明确签署知晓风险强制放行（FORCE_ACCEPT_RISK=true），请在 01_spec.md 中客观单列【架构师异议与强行放行风险备案】后予以立项。\n"
                 if force_flag else
-                "请客观评估研究者的最新反驳/补充：若其反驳仍违背统计学或生物学硬逻辑，请继续直白争辩（首行输出 STATUS: DEBATE），绝不无原则顺从！严格执行强制两段过审（阶段一：工作内容与前提确认 → 阶段二：方法细节确认），每轮按“目标 → 输入 → 方法细节 → 拆分 → 验收”的顺序聚焦当前阶段相关的所有问题并推进；哪怕研究者在阶段一已回复同意，只要尚未完成专门的「阶段二：方法细节确认」（逐环讲透每步变换、工具/统计模型原理、过滤/归一化/校正口径、关键参数默认值与替代方案差异及验收/停止条件）并获明确确认，严禁输出正式 01_spec.md，必须继续输出 STATUS: DEBATE [阶段二：方法细节确认]。\n"
+                "请客观评估研究者的最新反驳/补充：若其反驳仍违背统计学或生物学硬逻辑，请继续直白争辩（首行输出 STATUS: DEBATE），绝不无原则顺从！严格执行强制两段过审（阶段一：工作内容与前提确认 → 阶段二：方法细节确认），每轮按“目标 → 输入 → 方法细节 → 拆分 → 验收”的顺序聚焦当前阶段相关的所有问题并推进；哪怕研究者在阶段一已回复同意，只要尚未完成专门的「阶段二：方法细节确认」（输出完整可读 Markdown 方法蓝图草稿：目的与暂不做什么、输入/输出流向表、逐步软件/自写脚本与预期核心命令骨架、关键参数决策表、并行策略与验收/停止条件及待拍板项）并获明确确认，严禁输出正式 01_spec.md，必须继续输出 STATUS: DEBATE [阶段二：方法细节确认]。\n"
             )
+            pm_excerpt = load_project_map_excerpt(project_map_path)
+            pm_block = f"\n\n{pm_excerpt}" if pm_excerpt else ""
             run_agy_agent(
                 role="architect_debate",
                 model=args.architect_model,
@@ -271,7 +290,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                     "MODE = PLAN\n"
                     + debate_goal_note
                     + f"命令行约束:\n{hint_block}\n\n"
-                    + f"=== 00_request.md ===\n{req_file.read_text(encoding='utf-8-sig')}\n\n"
+                    + f"=== 00_request.md ===\n{req_file.read_text(encoding='utf-8-sig')}{pm_block}\n\n"
                     + f"=== 01_debate.md (历轮争辩记录) ===\n{debate_file.read_text(encoding='utf-8-sig')}\n\n"
                     + docs_text
                 ),
@@ -303,6 +322,14 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
             raise RuntimeError(f"架构师未产出有效的立项规格书: {spec_file}（可能模型返回为空，请检查后重试）")
 
         spec_meta = parse_spec_header(spec_file)
+        cleanup_method_draft_file(task_dir)
+        project_map_path = resolve_project_map_path(
+            task_dir,
+            explicit_path=getattr(args, "project_map", None),
+            spec_meta=spec_meta,
+        )
+        if not getattr(args, "dry_run", False):
+            update_project_map_on_start(task_dir, spec_file, project_map_path)
         target = build_effective_target(task_dir, spec_meta, cli_overrides, watch.get("target"))
         server_doc = resolve_server_doc_path(servers_dir, target["server_doc"], target["backend"])
         watch["target"] = target
@@ -388,6 +415,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                 )
                 if escalation_file.is_file():
                     record_plugin_feedback_if_flagged(task_dir, "architect_diagnose", read_text_utf8(escalation_file, lossy=True))
+                update_project_map_on_escalation(task_dir, spec_file, project_map_path, "生物学数据异常")
                 print(
                     f"\n[已交架构师诊断] 请勿在主对话手改 scripts/、直接上传脚本或绕开守护脚本提交作业。\n"
                     f"  - 若 {escalation_file.name} 判定为纯工程/代码问题，请直接运行:\n"
@@ -431,6 +459,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                 agy_bin=args.agy_bin,
                 agy_mode=args.agy_mode,
                 reuse_probe=True,
+                project_map_path=project_map_path,
             )
             done_ok, retry_fb = _route_audit_verdict(verdict, cur_attempt)
             if done_ok:
@@ -452,6 +481,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                     prompts_dir=prompts_dir,
                     agy_bin=args.agy_bin,
                     agy_mode=args.agy_mode,
+                    project_map_path=project_map_path,
                 )
                 done_ok, retry_fb = _route_audit_verdict(verdict, cur_attempt)
                 if done_ok:
@@ -465,7 +495,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                 start_attempt = cur_attempt + 1
                 feedback_context = f"上次运行非零退出，故障摘要已存至 state/err_attempt_{cur_attempt}.log:\n{log_summary}"
 
-        # 主循环：编码 -> 零额度预检 -> 异构审核 -> SHA256 上锁 -> 提交执行 -> 探针结果验收
+        # 主循环：编码 -> 实际环境 smoke_test -> 异构审核 -> SHA256 上锁 -> 提交执行 -> 探针结果验收
         for attempt in range(start_attempt, max_retries + 1):
             watch["attempt"] = attempt
             save_watch_state(task_dir, watch)
@@ -553,49 +583,42 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                         feedback_context = "错误：scripts/ 下未检测到任何脚本文件，请在 scripts/ 下写入代码。"
                         continue
 
-                    # 零额度前置硬规则闸门（拦截低级语法/套壳/吞错/未登记软件路径，不花审核额度）
-                    gate_errors = zero_token_pre_gate(scripts_dir, server_doc, target)
-                    if gate_errors:
-                        gate_report = "STATUS: REJECTED\n\n[零额度硬规则闸门拦截]\n- " + "\n- ".join(gate_errors)
-                        write_text_utf8_lf(review_code_file, gate_report + "\n")
-                        print(f"[预检拦截] 命中 {len(gate_errors)} 条硬规则，直接打回工程师修复（零审核 Token）。")
-                        feedback_context = f"未通过前置硬规则预检（第 {rev_round} 次），请逐条修正:\n{gate_report}"
-                        continue
-
-                    # 零额度 + 实际运行环境 smoke_test（本地核验工程师报告；远端自动上传 run_smoke.sh 至集群实跑）
+                    # 实际运行环境 smoke_test（本地核验工程师报告；远端自动上传 run_smoke.sh 至集群实跑）
                     smoke_state = "pass"
                     if target["backend"] == "local":
                         smoke_state, smoke_err = check_engineer_smoke_test(smoke_file, scripts_dir)
                         if smoke_state == "fail":
-                            print("[自测拦截] 本地 smoke_test 未通过，直接打回工程师修复（零审核 Token）。")
+                            print("[自测拦截] 本地 smoke_test 未通过，直接打回工程师修复。")
                             feedback_context = smoke_err or "smoke_test 未通过，请修复后重跑。"
                             continue
                         if smoke_state in ("missing", "stale") and not smoke_nudge_used and rev_round < max_static:
                             smoke_nudge_used = True
-                            print(f"[自测拦截] 本地 smoke_test 状态={smoke_state}，打回工程师补跑极小数据测试（零审核 Token）。")
+                            print(f"[自测拦截] 本地 smoke_test 状态={smoke_state}，打回工程师补跑极小数据测试。")
                             feedback_context = smoke_err or "请在实际本地环境补跑极小数据 smoke_test 并写入 state/smoke_test.md。"
                             continue
                         if smoke_state in ("missing", "stale"):
                             print(f"[自测告警] 本地 smoke_test 仍为 {smoke_state}，继续交审并在审核上下文显式标注。", flush=True)
                     else:
-                        smoke_script_errs = zero_token_smoke_script_gate(state_dir / "smoke_test", target)
-                        if smoke_script_errs:
-                            smoke_err_msg = "STATUS: REJECTED\n\n[远端 smoke_test 脚本预检拦截]\n- " + "\n- ".join(smoke_script_errs)
-                            print(f"[自测拦截] 远端 run_smoke.sh 预检命中 {len(smoke_script_errs)} 条问题，打回工程师修复（零审核 Token）。")
-                            feedback_context = smoke_err_msg
+                        smoke_sh = state_dir / "smoke_test" / "run_smoke.sh"
+                        if not smoke_sh.is_file():
+                            print("[自测拦截] 缺少 state/smoke_test/run_smoke.sh，打回工程师补写远端冒烟脚本。")
+                            feedback_context = (
+                                "BACKEND=lrw 下 smoke_test 必须在远端实际运行环境执行，请在 state/smoke_test/run_smoke.sh 中编写极小数据冒烟测试脚本"
+                                "（使用 ./scripts/...、./smoke_test/inputs/...、./smoke_test/outputs/... 与 servers/*.md 中的真实工具绝对路径；严禁放进 scripts/ 或正式 results/）。"
+                            )
                             continue
                         if getattr(args, "dry_run", False):
                             smoke_state = "dry_run"
                             write_text_utf8_lf(
                                 smoke_file,
-                                "STATUS: PENDING_REMOTE\n- [Dry-Run] 已通过 run_smoke.sh 静态预检，按 --dry-run 未连接远端执行。\n",
+                                "STATUS: PENDING_REMOTE\n- [Dry-Run] 已检测到 run_smoke.sh，按 --dry-run 未连接远端执行。\n",
                             )
                             print("[Dry-Run] 已跳过远端 smoke_test 实际执行。", flush=True)
                         else:
                             assert bridge is not None
                             smoke_ok, smoke_report = run_remote_smoke_test(bridge, ws_info, task_dir, target, smoke_file)
                             if not smoke_ok:
-                                print("[远端自测拦截] 远端实际环境 smoke_test 未通过，直接打回工程师修复（零审核 Token）。")
+                                print("[远端自测拦截] 远端实际环境 smoke_test 未通过，直接打回工程师修复。")
                                 feedback_context = (
                                     f"远端实际运行环境 smoke_test 失败（第 {rev_round} 次），请结合以下真实日志修复脚本或 smoke_test 后重提交:\n"
                                     f"{smoke_report}"
@@ -816,6 +839,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                 prompts_dir=prompts_dir,
                 agy_bin=args.agy_bin,
                 agy_mode=args.agy_mode,
+                project_map_path=project_map_path,
             )
             done_ok, retry_fb = _route_audit_verdict(verdict, attempt)
             if done_ok:
@@ -855,6 +879,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
         )
         if escalation_file.is_file():
             record_plugin_feedback_if_flagged(task_dir, "architect_diagnose", read_text_utf8(escalation_file, lossy=True))
+        update_project_map_on_escalation(task_dir, spec_file, project_map_path, "熔断 (CIRCUIT_BROKEN)")
         print_plugin_feedback_reminder(task_dir)
         sys.exit(1)
     finally:

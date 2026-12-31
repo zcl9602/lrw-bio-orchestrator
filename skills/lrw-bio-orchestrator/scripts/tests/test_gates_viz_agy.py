@@ -1,4 +1,4 @@
-"""Unit tests for gates, viz, and agy_client."""
+"""Unit tests for runtime entry builders, viz, and agy_client."""
 
 from __future__ import annotations
 
@@ -14,108 +14,24 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from daemon_lib import agy_client, core, gates, viz  # noqa: E402
+from daemon_lib import agy_client, backends, core, smoke_remote, viz  # noqa: E402
 
 
-class TestGates(unittest.TestCase):
+class TestRuntimeEntryScripts(unittest.TestCase):
     def test_remote_entry_scripts_traps_and_smoke_exclusions(self) -> None:
-        smoke_sh = gates.build_remote_smoke_entry_sh()
+        smoke_sh = smoke_remote.build_remote_smoke_entry_sh()
         self.assertIn("trap 'rm -f \"$TASK_ROOT/smoke_test/._run_smoke_lf.sh\"' EXIT", smoke_sh)
+        self.assertIn('for _sf in "$TASK_ROOT"/scripts/*.sh; do', smoke_sh)
+        self.assertIn('bash -n "$_sf" || exit 78', smoke_sh)
 
-        daemon_sh = gates.build_remote_daemon_entry_sh({"run.sh": "abc"}, "#!/usr/bin/env bash\n")
+        daemon_sh = backends.build_remote_daemon_entry_sh({"run.sh": "abc"}, "#!/usr/bin/env bash\n")
         self.assertIn("trap 'rm -f \"$TASK_ROOT/scripts/._run_lf.sh\"' EXIT", daemon_sh)
         find_lines = [ln for ln in daemon_sh.splitlines() if ln.strip().startswith("find ")]
         self.assertEqual(len(find_lines), 3)
         for fln in find_lines:
             self.assertIn('-not -path "$TASK_ROOT/smoke_test*"', fln)
 
-    def test_zero_token_pre_gate_todo_strings_except_and_verified_paths(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            scripts_dir = root / "scripts"
-            scripts_dir.mkdir()
-            server_doc = root / "hpc.md"
-            server_doc.write_text(
-                "# Server Profile: hpc\n- BACKEND: lrw\n\n"
-                "## 已验证软件二进制绝对路径\n"
-                "- samtools: /opt/bio/bin/samtools\n"
-                "- badtool: [PROBED_NOT_FOUND（未安装）]\n",
-                encoding="utf-8",
-            )
-            target = {"backend": "lrw", "lrw_route": "submit"}
-
-            # 1. Catch TODO in comments, non-docstring banned strings, multiline/bare except, and PROBED_NOT_FOUND / relative _BIN
-            (scripts_dir / "run.sh").write_text(
-                "#!/usr/bin/env bash\n"
-                "set -euo pipefail\n"
-                "BAD_BIN='/opt/missing/badtool'\n"
-                "REL_BIN='samtools'\n"
-                "# TODO: finish later\n"
-                "\"$BAD_BIN\" --version\n",
-                encoding="utf-8",
-            )
-            (scripts_dir / "helper.py").write_text(
-                '"""Docstring mentioning conda activate and 2>/dev/null and || true safely."""\n'
-                "import subprocess\n"
-                "def f():\n"
-                '    """Another docstring with conda activate"""\n'
-                "    # TODO: replace stub\n"
-                "    try:\n"
-                "        subprocess.run('conda activate env && ls 2>/dev/null || true', shell=True)\n"
-                "    except (\n"
-                "        ValueError,\n"
-                "        TypeError,\n"
-                "    ):\n"
-                "        pass\n"
-                "    try:\n"
-                "        x = 1\n"
-                "    except:\n"
-                "        ...\n",
-                encoding="utf-8",
-            )
-            errs = gates.zero_token_pre_gate(scripts_dir, server_doc, target)
-            joined = "\n".join(errs)
-            self.assertIn("TODO", joined)
-            self.assertIn("conda activate", joined)
-            self.assertIn("|| true", joined)
-            self.assertIn("2>/dev/null", joined)
-            self.assertIn("空 except 块", joined)
-            self.assertIn("必须是以 '/' 开头的绝对路径", joined)
-
-            # Even if a path appears on a [PROBED_NOT_FOUND] line, it must not be treated as verified
-            server_doc.write_text(
-                "# Server Profile: hpc\n- BACKEND: lrw\n\n"
-                "## 已验证软件二进制绝对路径\n"
-                "- samtools: /opt/bio/bin/samtools\n"
-                "- ghost: [PROBED_NOT_FOUND /opt/ghost/bin/ghost]\n",
-                encoding="utf-8",
-            )
-            (scripts_dir / "run.sh").write_text(
-                "#!/usr/bin/env bash\n"
-                "set -euo pipefail\n"
-                "GHOST_BIN='/opt/ghost/bin/ghost'\n"
-                "\"$GHOST_BIN\" --version\n",
-                encoding="utf-8",
-            )
-            (scripts_dir / "helper.py").write_text(
-                '"""Docstring with conda activate and || true and 2>/dev/null."""\n'
-                "def ok():\n"
-                "    try:\n"
-                "        return 1\n"
-                "    except ValueError as exc:\n"
-                "        raise RuntimeError('fail') from exc\n",
-                encoding="utf-8",
-            )
-            errs2 = gates.zero_token_pre_gate(scripts_dir, server_doc, target)
-            self.assertTrue(any("GHOST_BIN" in e for e in errs2))
-            self.assertFalse(any("helper.py" in e for e in errs2))
-
-    def test_windows_msys_sandbox_bash_failure_is_skipped_not_syntax_error(self) -> None:
-        smoke_entry = gates.build_remote_smoke_entry_sh()
-        self.assertIn('for _sf in "$TASK_ROOT"/scripts/*.sh; do', smoke_entry)
-        self.assertIn('bash -n "$_sf" || exit 78', smoke_entry)
-
-        # 1. find_real_bash returns None when candidate fails MSYS sandbox startup probe
+    def test_find_real_bash_skips_unusable_msys_sandbox_binary(self) -> None:
         msys_err = mock.MagicMock(
             returncode=1,
             stderr=b"0 [main] bash (123) NtCreateDirectoryObject: 0xC0000022\n",
@@ -126,67 +42,6 @@ class TestGates(unittest.TestCase):
             mock.patch.object(core.subprocess, "run", return_value=msys_err),
         ):
             self.assertIsNone(core.find_real_bash())
-
-        # 2. Remote lrw gates must NEVER invoke local bash -n; local mode MUST strictly check in local env (never skip silently)
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            scripts_dir = root / "scripts"
-            smoke_dir = root / "state" / "smoke_test"
-            scripts_dir.mkdir(parents=True)
-            smoke_dir.mkdir(parents=True)
-            server_doc = root / "hpc.md"
-            server_doc.write_text("# hpc\n", encoding="utf-8")
-            (scripts_dir / "run.sh").write_text("#!/usr/bin/env bash\nset -euo pipefail\necho ok\n", encoding="utf-8", newline="\n")
-            (smoke_dir / "run_smoke.sh").write_text("#!/usr/bin/env bash\nset -euo pipefail\necho ok\n", encoding="utf-8", newline="\n")
-            lrw_target = {"backend": "lrw", "lrw_route": "submit"}
-            local_target = {"backend": "local"}
-
-            with (
-                mock.patch.object(gates, "find_real_bash", side_effect=AssertionError("lrw must not probe local bash")),
-                mock.patch.object(gates.subprocess, "run", side_effect=AssertionError("lrw must not run local bash -n")),
-            ):
-                self.assertEqual(gates.zero_token_pre_gate(scripts_dir, server_doc, lrw_target), [])
-                self.assertEqual(gates.zero_token_smoke_script_gate(smoke_dir, lrw_target), [])
-
-            # In local mode, MSYS startup failure or missing local bash MUST fail the gate (never silently skip)
-            with (
-                mock.patch.object(gates, "find_real_bash", return_value=r"C:\Program Files\Git\bin\bash.exe"),
-                mock.patch.object(gates.subprocess, "run", return_value=msys_err),
-            ):
-                msys_local_errs = gates.zero_token_pre_gate(scripts_dir, server_doc, local_target)
-                self.assertTrue(any("无法启动 MSYS bash" in e for e in msys_local_errs), msg=str(msys_local_errs))
-
-            with mock.patch.object(gates, "find_real_bash", return_value=None):
-                no_bash_errs = gates.zero_token_pre_gate(scripts_dir, server_doc, local_target)
-                self.assertTrue(any("未找到真实可用的 bash" in e for e in no_bash_errs), msg=str(no_bash_errs))
-
-            # In local mode, real bash syntax errors are caught
-            with (
-                mock.patch.object(gates, "find_real_bash", return_value="/usr/bin/bash"),
-                mock.patch.object(
-                    gates.subprocess,
-                    "run",
-                    return_value=mock.MagicMock(returncode=2, stderr=b"bash: line 3: unexpected EOF\n"),
-                ),
-            ):
-                pre_errs = gates.zero_token_pre_gate(scripts_dir, server_doc, local_target)
-                self.assertTrue(any("Bash 语法错误" in e for e in pre_errs))
-
-            # In local mode, PowerShell .ps1 scripts are syntax-checked in local PowerShell
-            ps_dir = root / "scripts_ps"
-            ps_dir.mkdir()
-            (ps_dir / "run.ps1").write_text('$ErrorActionPreference = "Stop"\nWrite-Host "ok"\n', encoding="utf-8", newline="\n")
-            with (
-                mock.patch.object(gates.shutil, "which", return_value="powershell.exe"),
-                mock.patch.object(gates.subprocess, "run", return_value=mock.MagicMock(returncode=0, stderr=b"", stdout=b"")),
-            ):
-                self.assertEqual(gates.zero_token_pre_gate(ps_dir, server_doc, local_target), [])
-            with (
-                mock.patch.object(gates.shutil, "which", return_value="powershell.exe"),
-                mock.patch.object(gates.subprocess, "run", return_value=mock.MagicMock(returncode=1, stderr=b"Missing closing '}'\n", stdout=b"")),
-            ):
-                ps_errs = gates.zero_token_pre_gate(ps_dir, server_doc, local_target)
-                self.assertTrue(any("PowerShell 语法错误" in e for e in ps_errs))
 
 
 class TestViz(unittest.TestCase):

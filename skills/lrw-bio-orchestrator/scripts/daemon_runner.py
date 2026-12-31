@@ -14,7 +14,7 @@
    - 支持 `cancel <task_dir>` 终止正在排队的调度作业或后台进程。
 3. 省额度与高可靠防偷懒闭环：
    - 4 个 AGY 推理角色完全不挂载远程 MCP（零工具 Schema 税、不掉登录态）；
-   - 唤醒代码审核员前执行零额度硬规则闸门（语法树校验、防吞错/防套壳正则扫描、软件白名单核对）；
+   - 实际运行环境极小数据 `smoke_test` 验证通过后，由跨底座异构代码审核员结合上下文统一审查规范与性能；
    - 审核前后联合 SHA256 哈希锁死 scripts/（远端启动前二次校验 sha256sum）；
    - 报错日志刷屏折叠去噪 + 多样本输出分布统计探针 + 结果审核与归档单轮二合一。
 """
@@ -100,9 +100,10 @@ def add_execution_override_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--commands-file", default=None, help="array 模式下位于 scripts/ 内的命令清单文件名 (默认 commands.txt)")
     p.add_argument("--pbs-flavor", choices=["pbs-pro", "torque"], default=None, help="显式指定 PBS 方言 (pbs-pro 或 torque)")
     p.add_argument("--jobname", default=None, help="显式指定调度作业名（默认从任务目录名派生，Slurm<=48/PBS<=15 字符且字母开头）")
+    p.add_argument("--project-map", default=None, help="显式指定项目级 1 页全局地图 PROJECT_MAP.md 路径（默认自动定位项目根目录）")
     p.add_argument("--refresh-env", action="store_true", help="强制重新自动探测并更新目标服务器/本地环境档案")
     p.add_argument("--with-viz", action="store_true", help="结果审核 PASS 后自动唤醒 CNS 美工 Agent 生成多方案图表并沉淀审美记录")
-    p.add_argument("--dry-run", action="store_true", help="仅走完立项->写码->零额度预检->异构代码审核->哈希上锁，不实际启动运行")
+    p.add_argument("--dry-run", action="store_true", help="仅走完立项->写码->smoke_test->异构代码审核->哈希上锁，不实际启动运行")
     p.add_argument("--skip-architect", action="store_true", help="已有手写 01_spec.md 时直接跳过架构师立项")
     p.add_argument("--poll-interval", type=int, default=None, help="状态轮询间隔秒数 (默认本地 10s，远程 60s)")
     p.add_argument("--max-exec-retries", type=int, default=DEFAULT_MAX_EXEC_RETRIES, help="最大运行/结果打回重试轮数 (默认 3)")

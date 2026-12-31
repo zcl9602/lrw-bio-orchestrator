@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -17,7 +18,6 @@ from .core import (
     read_text_utf8,
     write_text_utf8_lf,
 )
-from .gates import build_remote_daemon_entry_sh, find_local_entry_script
 from .state import (
     _filter_batch_options,
     _normalize_commands_relpath,
@@ -31,6 +31,161 @@ from .state import (
 
 if TYPE_CHECKING:
     from .mcp_bridge import LrwMcpBridge
+
+
+def find_local_entry_script(scripts_dir: Path) -> tuple[str, Path] | None:
+    for kind, fname in [("python", "run.py"), ("powershell", "run.ps1"), ("bash", "run.sh")]:
+        p = scripts_dir / fname
+        if p.is_file():
+            return kind, p
+    return None
+
+
+def build_remote_daemon_entry_sh(per_file_sha256: dict[str, str], entry_sh_text: str) -> str:
+    """
+    构建上传到远端 <work_subdir>/._daemon_entry.sh 的零依赖包装器（无 /dev/fd 进程替换依赖，兼容受限 HPC 节点与容器）：
+    1. 远端计算节点二次核验 scripts/* 的 SHA256；
+    2. 在实际计算节点核验前 25 行声明的 _BIN 可执行路径与输入非空路径；
+    3. 归一化 CRLF 后运行 bash scripts/run.sh；
+    4. 若退出码为 0，当场在同一计算节点生成多样本折叠体检摘要 logs/probe_summary.txt，
+       供本机直接通过 workspace_read_file 拉回（避免在 submit_only 登录节点跑 find/gzip 违规或额外排队）。
+    """
+    sha_checks: list[str] = []
+    for rel, digest in sorted(per_file_sha256.items()):
+        q_rel = shlex.quote(f"scripts/{rel}")
+        sha_checks.append("\n".join([
+            f'actual_sha=$(sha256sum "$TASK_ROOT/"{q_rel} | cut -d" " -f1)',
+            f'if [ "$actual_sha" != "{digest}" ]; then',
+            f'    echo "SECURITY_ABORT: 远端 scripts/{rel} SHA256 ($actual_sha) 与本地签发锁 ({digest}) 不一致" >&2',
+            '    exit 77',
+            'fi',
+        ]))
+    sha_block = "\n".join(sha_checks) if sha_checks else ":"
+
+    top_25 = "\n".join(entry_sh_text.splitlines()[:25])
+    path_checks: list[str] = []
+    for m in re.finditer(r"^\s*([A-Z][A-Z0-9_]*)\s*=\s*[\"'](/[^\"'$\n]+)[\"']", top_25, re.M):
+        var_name, abs_path = m.group(1), m.group(2)
+        q = shlex.quote(abs_path)
+        if var_name.endswith(("_BIN", "_EXEC")):
+            path_checks.append(f"[ -x {q} ] || {{ echo 'PRECHECK_MISSING_EXEC:{var_name}={abs_path}' >&2; exit 78; }}")
+        elif var_name.endswith(("_IN", "_REF", "_FA", "_FASTA", "_GFF", "_GTF", "_BAM", "_VCF", "_FQ")):
+            path_checks.append(f"[ -s {q} ] || {{ echo 'PRECHECK_MISSING_INPUT:{var_name}={abs_path}' >&2; exit 78; }}")
+
+    checks_block = "\n".join(path_checks) if path_checks else ":"
+    tpl = r"""#!/usr/bin/env bash
+set -uo pipefail
+TASK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$TASK_ROOT" || exit 76
+mkdir -p "$TASK_ROOT/logs" "$TASK_ROOT/results"
+
+# 0. 跨平台字符编码保护：仅在目标节点已安装对应 locale 时启用 UTF-8，避免 LC_ALL=C 下 cut/sort/python 中文异常
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *UTF-8*|*utf8*|*UTF8*) ;;
+    *)
+        if command -v locale >/dev/null 2>&1; then
+            _utf8_loc="$(locale -a 2>/dev/null | grep -iE '^(C|en_US|zh_CN)\.(utf-?8)$' | head -n 1 || true)"
+            if [ -n "$_utf8_loc" ]; then
+                export LC_CTYPE="$_utf8_loc"
+            fi
+        fi
+        ;;
+esac
+
+# 1. 远端 SHA256 完整性二次锁校验
+if command -v sha256sum >/dev/null 2>&1; then
+__SHA_BLOCK__
+fi
+
+# 2. 计算节点实地语法与路径预检（写入 scripts/._run_lf.sh 以保持 BASH_SOURCE[0] 仍指向 scripts/，结束后清理）
+trap 'rm -f "$TASK_ROOT/scripts/._run_lf.sh"' EXIT
+LC_ALL=C awk 'NR==1{sub(/^\357\273\277/,"")} {sub(/\r$/,""); print}' "$TASK_ROOT/scripts/run.sh" > "$TASK_ROOT/scripts/._run_lf.sh"
+bash -n "$TASK_ROOT/scripts/._run_lf.sh" || { rm -f "$TASK_ROOT/scripts/._run_lf.sh"; exit 78; }
+__CHECKS_BLOCK__
+
+# 3. 同步重定向执行主脚本（零 /dev/fd 进程替换依赖，避免 HPC 容器或受限节点报错与 tee 竞态）
+bash "$TASK_ROOT/scripts/._run_lf.sh" >"$TASK_ROOT/logs/run.out" 2>"$TASK_ROOT/logs/run.err"
+run_rc=$?
+rm -f "$TASK_ROOT/scripts/._run_lf.sh"
+printf '%s\n' "$run_rc" > "$TASK_ROOT/logs/exit_code.txt"
+if [ -s "$TASK_ROOT/logs/run.out" ]; then tail -n 120 "$TASK_ROOT/logs/run.out"; fi
+if [ -s "$TASK_ROOT/logs/run.err" ]; then tail -n 120 "$TASK_ROOT/logs/run.err" >&2; fi
+
+# 4. 零退出码时原地生成折叠体检探针摘要
+if [ "$run_rc" -eq 0 ]; then
+{
+    echo "=== 1. 目录文件清单与大小 ==="
+    find "$TASK_ROOT" -maxdepth 3 -not -path '*/.*' -not -path "$TASK_ROOT/logs*" -not -path "$TASK_ROOT/smoke_test*" -exec ls -lh {} + 2>/dev/null | head -n 120
+
+    echo ""
+    echo "=== 2. 压缩文件完整性校验 (.gz) ==="
+    gz_file_list="$TASK_ROOT/logs/._gz_list.tmp"
+    find "$TASK_ROOT" -maxdepth 3 -type f -name "*.gz" -not -path '*/.*' -not -path "$TASK_ROOT/smoke_test*" 2>/dev/null | sort > "$gz_file_list"
+    if [ ! -s "$gz_file_list" ]; then
+        echo "(无 .gz 文件)"
+    else
+        while IFS= read -r gz; do
+            [ -z "$gz" ] && continue
+            if [ ! -s "$gz" ]; then
+                echo "[CORRUPTED:0_BYTES] $gz"
+            elif gzip -t "$gz" 2>/dev/null; then
+                echo "[OK] $gz"
+            else
+                echo "[CORRUPTED] $gz"
+            fi
+        done < "$gz_file_list"
+    fi
+    rm -f "$gz_file_list"
+
+    echo ""
+    echo "=== 3. 结果表行数分布与离群抽样 ==="
+    for ext in tsv csv txt bed vcf gff gff3 gtf; do
+        flist="$TASK_ROOT/logs/._files_${ext}.tmp"
+        find "$TASK_ROOT" -maxdepth 3 -type f -name "*.$ext" -not -path '*/.*' -not -path "$TASK_ROOT/logs*" -not -path "$TASK_ROOT/scripts*" -not -path "$TASK_ROOT/smoke_test*" 2>/dev/null | sort > "$flist"
+        total=$(wc -l < "$flist" | tr -d ' ')
+        if [ "${total:-0}" -eq 0 ]; then
+            rm -f "$flist"
+            continue
+        fi
+        empty_cnt=0
+        tmp_counts="$TASK_ROOT/logs/._counts_${ext}.tmp"
+        : > "$tmp_counts"
+        while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            [ ! -s "$f" ] && empty_cnt=$((empty_cnt + 1))
+            lc=$(wc -l < "$f" 2>/dev/null | tr -d ' ')
+            printf '%s\t%s\n' "${lc:-0}" "$f" >> "$tmp_counts"
+        done < "$flist"
+        sort -n -k1,1 "$tmp_counts" > "${tmp_counts}.sorted"
+        min_line=$(head -n 1 "${tmp_counts}.sorted")
+        max_line=$(tail -n 1 "${tmp_counts}.sorted")
+        mid_idx=$(( (total + 1) / 2 ))
+        mid_line=$(sed -n "${mid_idx}p" "${tmp_counts}.sorted")
+        echo "[后缀分组 .$ext] 文件总数=$total | 0字节空文件=$empty_cnt | min=$(printf '%s' "$min_line" | cut -f1) | median=$(printf '%s' "$mid_line" | cut -f1) | max=$(printf '%s' "$max_line" | cut -f1)"
+        seen_samples="|"
+        for picked in "$min_line" "$mid_line" "$max_line"; do
+            pf=$(printf '%s' "$picked" | cut -f2-)
+            plc=$(printf '%s' "$picked" | cut -f1)
+            case "$seen_samples" in
+                *"|$pf|"*) continue ;;
+            esac
+            seen_samples="${seen_samples}${pf}|"
+            echo "--- SAMPLE FILE: $pf (lines=$plc) ---"
+            echo "[HEAD 3]:"
+            head -n 3 "$pf" | cut -c 1-240
+            echo "[TAIL 2]:"
+            tail -n 2 "$pf" | cut -c 1-240
+        done
+        rm -f "$flist" "$tmp_counts" "${tmp_counts}.sorted"
+    done
+} > "$TASK_ROOT/logs/probe_summary.txt" 2>&1
+fi
+
+exit "$run_rc"
+"""
+    return tpl.replace("__SHA_BLOCK__", sha_block).replace("__CHECKS_BLOCK__", checks_block)
 
 
 def upload_scripts_tree(bridge: LrwMcpBridge, ws_id: str, rel_dir: str, scripts_dir: Path) -> None:

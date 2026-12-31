@@ -265,6 +265,7 @@ def parse_spec_header(spec_file: Path) -> dict[str, str]:
         "JOB_NAME",
         "COMMANDS_FILE",
         "PBS_FLAVOR",
+        "PROJECT_MAP",
     }
     meta: dict[str, str] = {}
     for line in spec_file.read_text(encoding="utf-8-sig").splitlines()[:40]:

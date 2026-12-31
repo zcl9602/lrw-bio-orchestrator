@@ -35,10 +35,12 @@ tools:
    - 统计与过滤步骤必须输出 `[INFO]`、`[WARN]`、`[ERROR]`、`[DONE]` 及筛选前后计数，对无自然顺序的数据做确定性排序。
    - 严禁无故截断全量数据、硬编码单样本代替全量或留 `TODO`；关键长步骤先写 `.tmp` 成功后原子 `mv` 为正式结果文件。
 
-5. **并行与多线程（严禁无理由单线程串行）**：
-   - 对照 `01_spec.md` 的并行策略实现，**不得把明确可并行的多样本/多染色体/多区段重计算写成单线程 `for` 串行循环**（仅小数据 I/O 或确有全局依赖的步骤允许串行）。
-   - 在主脚本前 25 行平铺 `THREADS`（总核预算）、`JOBS`（并发数）与 `THREADS_PER_JOB`（单任务线程数），严格满足 `JOBS * THREADS_PER_JOB <= THREADS`（不超 `BATCH_CPU` / 节点核数）；支持线程参数的生信工具（如 `-t`、`-@`、`-num_threads`、`--threads`、`-T` 等）必须显式传参。
-   - 并发优先用可审计的任务清单配合已登记 `parallel`、`xargs -P "$JOBS"`、`bash` 控并发或 Python `concurrent.futures`（`max_workers=JOBS`）；**每个子任务使用独立输出、独立 `.tmp` 与独立日志**（严禁并发写同一文件或共享临时目录），必须捕获并传递任意子任务非零退出码，结果非空且存在 `.done` 时支持跳过续跑；汇总阶段按清单/参考字典确定性排序。
+5. **并行、多线程与高性能编码铁律（严禁假并发、线程风暴与低效慢循环）**：
+   - **配额对齐与自检**：对照 `01_spec.md` 的并发策略实现，**不得把明确可并行的多样本/多染色体/多区段重计算写成单线程 `for` 串行循环**（仅小数据 I/O 或确有全局依赖的步骤允许串行）。在主脚本前 25 行平铺 `THREADS`（总核预算）、`JOBS`（并发数）与 `THREADS_PER_JOB`（单任务线程数），严格满足 `JOBS * THREADS_PER_JOB <= THREADS`（不超 `BATCH_CPU` / 节点核数）；`run.sh` 开头须读取真实可用核数（`SLURM_CPUS_PER_TASK` / `PBS_NP` / `nproc`），若实际分配核数低于预设立即打印 `[WARN]` 并按真实核数重算 `JOBS`/`THREADS_PER_JOB` 防止 1 核超配打架。
+   - **禁 Python GIL 假并发与 BLAS 线程风暴**：CPU 密集型 Python 并发必须用 **`ProcessPoolExecutor`**（或外部 `xargs -P "$JOBS"` / 已登记 `parallel`），**严禁用 `ThreadPoolExecutor` 跑 CPU 密集解析或计算**。多进程搭配 `numpy`/`scipy`/`pandas`/`R` 时，必须在 `run.sh` 或导入数值库前强制导出 `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1`，避免数百线程争抢核数。
+   - **禁大表慢循环**：海量行/大表处理**严禁 `pandas.iterrows()` 或 `df.apply(axis=1)`**，必须用向量化列运算、`numpy`、C 扩展（如 `pysam`）或 `awk`/流式扫描。
+   - **流式管道 + 并行压缩 + 本地临时盘 + 防长尾**：支持线程参数的生信工具（`-t`、`-@`、`-num_threads`、`--threads`、`-T` 等）必须显式传参；重型比对/格式转换优先 Unix 管道直连（如 `minimap2 | samtools sort -@`）减少网络存储巨型中间文件反复落盘；压缩/解压优先使用已登记的 `pigz`/`bgzip -@`；大文件排序显式传 `sort --parallel="$THREADS" -S ... -T "${TMPDIR:-/tmp}"`；按染色体或大小悬殊样本并发时按输入大小/长度**降序排程（大任务先跑）**防长尾。
+   - **并发隔离、断点续跑与分步计时**：**每个子任务使用独立输出、独立 `.tmp` 与独立日志**（严禁并发写同一文件或共享临时目录），必须捕获并传递任意子任务非零退出码，结果非空且存在 `.done` 时支持跳过续跑；汇总阶段按清单/参考字典确定性排序；每个主要分析步骤在正式运行时输出 `[TIMING] step=<名> elapsed=<秒>s threads=<N>`（零额外开销，便于定位耗时瓶颈）。
 
 6. **交审前必在实际运行环境完成极小数据 `smoke_test`（严禁裸交审查，严禁只拿本地代替远端）**：
    - 写完或每次修改 `scripts/*` 后、交给代码审核之前，必须在隔离目录 `state/smoke_test/` 准备极小数据量冒烟测试，并**在目标实际运行环境中跑通**（`Bash` 工具仅用于本机语法检查与 `local` 后端的极小测试，**严禁跑全量数据、严禁调 `sbatch`/`qsub`**）。
@@ -53,6 +55,10 @@ tools:
      - `BACKEND: local`：在 `state/smoke_test/` 编写 `run_smoke.py` / `run_smoke.ps1` / `run_smoke.sh` 及 `inputs/`，直接在本机实际运行环境跑通，写入 `state/smoke_test.md`（首行 `STATUS: PASS` 或 `STATUS: FAIL`）。若为 `STATUS: FAIL`，先自行修好重跑通过后再交审。
      - `BACKEND: lrw`：**禁止用本地部分测试冒充 `PASS`，也不要写 `PASS_LOCAL_PARTIAL`**。必须在 `state/smoke_test/` 编写可复用的 **`run_smoke.sh`**（及微型 `inputs/`；以远端任务根目录为 cwd，调用 `./scripts/...`、`./smoke_test/inputs/...`、`./smoke_test/outputs/...`，直接引用 `servers/*.md` 中真实远端工具绝对路径；前 30 行含 `set -euo pipefail`，UTF-8 无 BOM + LF，严禁 `#SBATCH`/`#PBS`/`sbatch`/`qsub`/`conda activate`/`|| true`/`2>/dev/null`），并在 `state/smoke_test.md` 首行写 `STATUS: PENDING_REMOTE`（简列测试目标与 `state/smoke_test/` 保留结构）。随后由 `daemon_runner.py` 上传至远端工作区并在**实际计算节点/远端服务器**执行 `run_smoke.sh`，将真实结果回写 `state/smoke_test.md`（`STATUS: PASS` 或 `STATUS: FAIL`），通过后才交审（对话内 subagent 若持有 `lrworkspace` MCP 则直接远端执行验证）。
    - **`state/smoke_test.md` 首行固定格式**（不加引号、加粗或代码块）：`STATUS: PASS`、`STATUS: PENDING_REMOTE`（仅 `lrw` 等待守护脚本上机执行前）或 `STATUS: FAIL`；其后简列：执行环境、测试命令、微型输入说明、路径/文件/表头/ID 匹配核验结果（含前后计数）、`state/smoke_test/` 保留结构（方便复测）。
+
+7. **严格对照蓝图实现并如实登记偏差（保障跑后对账）**：
+   - 严格按 `01_spec.md` 第 3～4 节已确认的软件、流程步骤、预期命令骨架与关键参数表实现，**严禁擅自更改已确认的科学阈值、分组或比较方向**。
+   - 若因实际软件版本、输入格式或并发兼容必须做工程微调（如增补兼容 flag、补充清洗步、调整并发度），须在 `state/smoke_test.md` 末尾新增 1～5 行 `=== SPEC_DEVIATIONS ===` 如实写明「原方案 → 实际实现 → 原因」（完全一致则写 `无偏差`），供终审与 `README.md` 跑后对账。
 
 ## 插件硬编码或设置不合理上报
 

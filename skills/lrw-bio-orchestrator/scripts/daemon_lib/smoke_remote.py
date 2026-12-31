@@ -8,14 +8,79 @@ import shlex
 import time
 from typing import TYPE_CHECKING, Any
 
+from .agy_client import read_first_status_line
 from .backends import query_lrw_job_once, upload_scripts_tree
-from .core import now_iso, write_text_utf8_lf
-from .gates import build_remote_smoke_entry_sh
-from .state import _filter_batch_options, denoise_log_text, derive_default_jobname
+from .core import now_iso, read_text_utf8, write_text_utf8_lf
+from .state import _filter_batch_options, denoise_log_text, derive_default_jobname, list_clean_script_files
 
 if TYPE_CHECKING:
     from pathlib import Path
     from .mcp_bridge import LrwMcpBridge
+
+
+def check_engineer_smoke_test(smoke_file: Path, scripts_dir: Path) -> tuple[str, str | None]:
+    """核验本地 backend=local 工程师在实际本机环境完成的极小数据 smoke_test 记录。
+    返回 (state, error_msg)，state 取值: pass / fail / stale / missing
+    """
+    if not smoke_file.is_file():
+        return (
+            "missing",
+            "未检测到 state/smoke_test.md；请在 state/smoke_test/ 下按整洁结构（inputs/、outputs/、run_smoke.*）用极小数据在实际本地环境完成 smoke_test"
+            "（核验路径、文件读写、表头/分隔符、ID 匹配与输出格式），保留该目录便于复测并写入 state/smoke_test.md（首行 STATUS: PASS 或 STATUS: FAIL）。",
+        )
+    status = read_first_status_line(smoke_file)
+    if status == "STATUS: FAIL":
+        detail = read_text_utf8(smoke_file, lossy=True).strip()
+        return ("fail", f"工程师自测 smoke_test 未通过，请修复后重跑并更新 state/smoke_test.md：\n{detail}")
+    if status != "STATUS: PASS":
+        return (
+            "fail",
+            f"本地模式下 state/smoke_test.md 首行状态必须为 STATUS: PASS 或 STATUS: FAIL（当前: {status!r}）。",
+        )
+    s_files = list_clean_script_files(scripts_dir)
+    if s_files:
+        newest_script_ns = max(f.stat().st_mtime_ns for f in s_files)
+        if smoke_file.stat().st_mtime_ns < newest_script_ns:
+            return (
+                "stale",
+                "state/smoke_test.md 早于 scripts/ 中最新修改的脚本；请在最新代码上重跑极小数据 smoke_test 并刷新 state/smoke_test.md。",
+            )
+    return ("pass", None)
+
+
+def build_remote_smoke_entry_sh() -> str:
+    """生成远端极小数据 smoke_test 包装脚本（不触碰正式 results/，仅覆盖 smoke_test/outputs/）。"""
+    return r"""#!/usr/bin/env bash
+set -uo pipefail
+TASK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$TASK_ROOT" || exit 76
+mkdir -p "$TASK_ROOT/smoke_test/outputs"
+
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *UTF-8*|*utf8*|*UTF8*) ;;
+    *)
+        if command -v locale >/dev/null 2>&1; then
+            _utf8_loc="$(locale -a 2>/dev/null | grep -iE '^(C|en_US|zh_CN)\.(utf-?8)$' | head -n 1 || true)"
+            if [ -n "$_utf8_loc" ]; then
+                export LC_CTYPE="$_utf8_loc"
+            fi
+        fi
+        ;;
+esac
+
+trap 'rm -f "$TASK_ROOT/smoke_test/._run_smoke_lf.sh"' EXIT
+for _sf in "$TASK_ROOT"/scripts/*.sh; do
+    [ -f "$_sf" ] || continue
+    bash -n "$_sf" || exit 78
+done
+LC_ALL=C awk 'NR==1{sub(/^\357\273\277/,"")} {sub(/\r$/,""); print}' "$TASK_ROOT/smoke_test/run_smoke.sh" > "$TASK_ROOT/smoke_test/._run_smoke_lf.sh"
+bash -n "$TASK_ROOT/smoke_test/._run_smoke_lf.sh" || exit 78
+bash "$TASK_ROOT/smoke_test/._run_smoke_lf.sh"
+rc=$?
+exit "$rc"
+"""
 
 
 def _upload_smoke_tree(bridge: LrwMcpBridge, ws_id: str, rel_dir: str, smoke_dir: Path, max_file_bytes: int = 5 * 1024 * 1024) -> int:

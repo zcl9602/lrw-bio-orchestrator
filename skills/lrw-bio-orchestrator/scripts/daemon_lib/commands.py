@@ -28,6 +28,13 @@ from .core import (
 )
 from .env_probe import build_architect_env_index, harvest_engineer_env_updates, parse_need_env_probe
 from .mcp_bridge import LrwMcpBridge
+from .project_map import (
+    cleanup_method_draft_file,
+    load_project_map_excerpt,
+    resolve_project_map_path,
+    sync_method_draft_file,
+    update_project_map_on_start,
+)
 from .state import (
     _normalize_commands_relpath,
     calc_scripts_sha256,
@@ -84,10 +91,13 @@ def cmd_debate(args: argparse.Namespace) -> None:
     hint_block = "\n".join(f"- {k.upper()}: {v}" for k, v in merged_tgt.items() if v) or "(按环境档案自动匹配)"
 
     spec_file.unlink(missing_ok=True)
+    project_map_path = resolve_project_map_path(task_dir, explicit_path=getattr(args, "project_map", None))
+    pm_excerpt = load_project_map_excerpt(project_map_path)
+    pm_block = f"\n\n{pm_excerpt}" if pm_excerpt else ""
     debate_note = (
         "研究者已显式传入 --force-accept-risk 签署风险知情放行：请停止阻断，输出正式 `01_spec.md`，但必须在第 1 节原样保留【架构师异议与强行放行风险备案】，绝不粉饰潜在统计或生物学缺陷。\n"
         if args.force_accept_risk
-        else "请以平等学术同行身份审视研究者的回应：若其辩解在方法学、统计功效或对照设计上依然站不住脚，请继续首行输出 `STATUS: DEBATE` 与其据理力争，绝不盲从！严格执行强制两段过审（阶段一：工作内容与前提确认 → 阶段二：方法细节确认），每轮按“目标 → 输入 → 方法细节 → 拆分 → 验收”的顺序聚焦当前阶段相关的所有问题并推进；仅当科学硬伤已消除、且阶段一（工作内容）与阶段二（核心分析流程与方法细节：每步变换、工具/统计模型原理、过滤/归一化/校正口径、关键参数默认值与替代方案差异及验收/停止条件）均已完整讨论并获研究者明确确认时，才输出正式 `01_spec.md`；否则继续输出 `STATUS: DEBATE [阶段二：方法细节确认]`。\n"
+        else "请以平等学术同行身份审视研究者的回应：若其辩解在方法学、统计功效或对照设计上依然站不住脚，请继续首行输出 `STATUS: DEBATE` 与其据理力争，绝不盲从！严格执行强制两段过审（阶段一：工作内容与前提确认 → 阶段二：方法细节确认），每轮按“目标 → 输入 → 方法细节 → 拆分 → 验收”的顺序聚焦当前阶段相关的所有问题并推进；仅当科学硬伤已消除、且阶段一（工作内容）与阶段二（输出完整可读 Markdown 方法蓝图草稿：目的与暂不做什么、输入/输出流向表、逐步软件/自写脚本与预期核心命令骨架、关键参数决策表、并行策略与验收/停止条件及待拍板项）均已完整讨论并获研究者明确确认时，才输出正式 `01_spec.md`；否则继续输出 `STATUS: DEBATE [阶段二：方法细节确认]`。\n"
     )
     run_agy_agent(
         role="architect_debate",
@@ -98,7 +108,7 @@ def cmd_debate(args: argparse.Namespace) -> None:
             "MODE = PLAN\n"
             + debate_note
             + f"目标配置参考:\n{hint_block}\n\n"
-            + f"=== 00_request.md ===\n{req_file.read_text(encoding='utf-8-sig')}\n\n"
+            + f"=== 00_request.md ===\n{req_file.read_text(encoding='utf-8-sig')}{pm_block}\n\n"
             + f"=== 01_debate.md (完整争辩上下文) ===\n{debate_file.read_text(encoding='utf-8-sig')}\n\n"
             + docs_text
         ),
@@ -126,9 +136,12 @@ def cmd_debate(args: argparse.Namespace) -> None:
         body = spec_text.strip()
         spec_file.unlink(missing_ok=True)
         write_text_utf8_lf(debate_file, debate_file.read_text(encoding="utf-8-sig").rstrip() + f"\n\n## [架构师追问/反驳 @ {now_iso()}]\n{body}\n")
+        draft_path = sync_method_draft_file(task_dir, body)
         watch["phase"] = "DEBATING"
         save_watch_state(task_dir, watch)
         print(f"\n================ 架构师继续争辩 ================\n{body}\n" + "=" * 48)
+        if draft_path is not None:
+            print(f"[方法蓝图草稿已更新] {draft_path}（建议在编辑器打开逐条审阅参数与预期命令）", flush=True)
         print(f"你可以继续运行 `python daemon_runner.py debate {task_dir} -m \"...\"` 回应，或加 `--force-accept-risk` 备案后强制推进。")
     elif probe_req:
         spec_file.unlink(missing_ok=True)
@@ -137,6 +150,13 @@ def cmd_debate(args: argparse.Namespace) -> None:
             "已清理占位 01_spec.md。请先运行 `python daemon_runner.py probe-env`（远程请带 `--workspace <名称>`）更新环境档案后再继续 `debate`。"
         )
     else:
+        cleanup_method_draft_file(task_dir)
+        eff_map = resolve_project_map_path(
+            task_dir,
+            explicit_path=getattr(args, "project_map", None),
+            spec_meta=parse_spec_header(spec_file),
+        )
+        update_project_map_on_start(task_dir, spec_file, eff_map)
         watch["phase"] = "SPEC_READY"
         save_watch_state(task_dir, watch)
         print(f"[达成学术共识，已生成正式立项规格书] {spec_file}")
@@ -481,6 +501,11 @@ def cmd_watch_array(args: argparse.Namespace) -> None:
             return
 
         if post_action == "audit":
+            pm_path = resolve_project_map_path(
+                tdir,
+                explicit_path=getattr(args, "project_map", None),
+                spec_meta=spec_meta,
+            )
             verdict = harvest_and_audit(
                 task_dir=tdir,
                 auditor_model=args.auditor_model,
@@ -490,6 +515,7 @@ def cmd_watch_array(args: argparse.Namespace) -> None:
                 prompts_dir=prompts_dir,
                 agy_bin=args.agy_bin,
                 agy_mode=args.agy_mode,
+                project_map_path=pm_path,
             )
             audit_file = tdir / "02_audit_result.md"
             if audit_file.is_file():

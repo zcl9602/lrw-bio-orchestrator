@@ -247,7 +247,6 @@ class TestWorkflowAndHelpers(unittest.TestCase):
 
             with (
                 mock.patch.object(workflow, "run_agy_agent", side_effect=_fake_agy),
-                mock.patch.object(workflow, "zero_token_pre_gate", return_value=[]),
                 mock.patch.object(workflow, "check_engineer_smoke_test", return_value=("pass", None)),
                 mock.patch.object(workflow, "launch_local_job", return_value={"backend": "local", "handle_type": "local_pid", "pid": 1, "work_dir": str(tdir / "workspace")}),
                 mock.patch.object(workflow, "poll_active_job_loop", return_value=(0, "done")),
@@ -358,7 +357,6 @@ class TestWorkflowAndHelpers(unittest.TestCase):
 
             with (
                 mock.patch.object(workflow, "run_agy_agent", side_effect=_fake_agy),
-                mock.patch.object(workflow, "zero_token_pre_gate", return_value=[]),
                 mock.patch.object(workflow, "check_engineer_smoke_test", return_value=("pass", None)),
                 mock.patch.object(workflow, "launch_local_job", return_value={"backend": "local", "handle_type": "local_pid", "pid": 1, "work_dir": str(tdir / "workspace")}),
                 mock.patch.object(workflow, "poll_active_job_loop", return_value=(0, "done")),
@@ -433,7 +431,6 @@ class TestWorkflowAndHelpers(unittest.TestCase):
 
             with (
                 mock.patch.object(workflow, "run_agy_agent", side_effect=_fake_agy),
-                mock.patch.object(workflow, "zero_token_pre_gate", return_value=[]),
                 mock.patch.object(workflow, "check_engineer_smoke_test", return_value=("pass", None)),
             ):
                 workflow.execute_workflow(tdir, args, is_resume=False)

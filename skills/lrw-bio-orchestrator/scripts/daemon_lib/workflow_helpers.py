@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import collections
+import gzip
+import statistics
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -16,9 +19,14 @@ from .core import (
     resolve_role_prompt_file,
     write_text_utf8_lf,
 )
-from .gates import collect_local_probe, zero_token_physical_probe_gate
 from .mcp_bridge import LrwMcpBridge
-from .state import list_clean_script_files, save_watch_state
+from .project_map import (
+    build_executed_scripts_digest,
+    parse_audit_sections,
+    resolve_project_map_path,
+    update_project_map_on_pass,
+)
+from .state import parse_spec_header, save_watch_state
 
 if TYPE_CHECKING:
     import argparse
@@ -96,18 +104,9 @@ def build_deterministic_readme(
     audit_text: str,
     probe_text: str,
 ) -> None:
-    """由 Python 原样截取真实参数、SHA256、作业句柄与审核员 ARCHIVE_NOTES 组装最终 README.md"""
-    notes = ""
-    if "=== ARCHIVE_NOTES ===" in audit_text:
-        notes = audit_text.split("=== ARCHIVE_NOTES ===", 1)[1].strip()
-    else:
-        notes = audit_text.strip()
-
-    scripts_dir = task_dir / "scripts"
-    header_blocks: list[str] = []
-    for f in list_clean_script_files(scripts_dir):
-        top_lines = "\n".join(f.read_text(encoding="utf-8-sig").splitlines()[:28])
-        header_blocks.append(f"### `scripts/{f.relative_to(scripts_dir).as_posix()}` 头部生效参数\n```text\n{top_lines}\n```")
+    """由 Python 原样截取真实参数、核心执行命令、SHA256、作业句柄与审核员对账/归档摘要组装最终 README.md"""
+    notes, _ = parse_audit_sections(audit_text)
+    scripts_digest = build_executed_scripts_digest(task_dir / "scripts", max_chars=9000)
 
     file_listing = probe_text.split("=== 2.", 1)[0].strip()
     handle_desc = (
@@ -135,11 +134,11 @@ def build_deterministic_readme(
         f"- **完成时间**：`{now_iso()}`\n"
         f"- **执行后端**：`{target['backend']}` ({handle_desc})\n"
         f"- **签发脚本联合 SHA256**：`{approved_sha256}`\n\n"
-        f"## 一、结果解读、清理建议与下一步衔接\n\n"
+        f"## 一、实际执行 vs 原方案对账、核心结果与下一步\n\n"
         f"{notes}\n\n"
-        f"## 二、实际生效的软件路径与核心参数（Python 原样摘录）\n\n"
-        + "\n\n".join(header_blocks)
-        + f"\n\n## 三、产出文件物理清单\n\n```text\n{file_listing}\n```\n"
+        f"## 二、实际生效的参数与核心执行命令（Python 原样摘录）\n\n"
+        f"{scripts_digest}\n\n"
+        f"## 三、产出文件物理清单\n\n```text\n{file_listing}\n```\n"
     )
     write_text_utf8_lf(task_dir / "README.md", readme)
 
@@ -203,6 +202,69 @@ def poll_active_job_loop(
 VALID_AUDIT_VERDICTS = ("STATUS: PASS", "STATUS: RETRY_CODE", "STATUS: ESCALATE_ARCHITECT")
 
 
+def collect_local_probe(work_dir: Path, probe_out: Path) -> None:
+    """纯 Python 本地结果体检探针（跨 Windows / Linux / macOS，不依赖 GNU find/wc/gzip 命令）"""
+    lines: list[str] = ["=== 1. 目录文件清单与大小 ==="]
+    all_files: list[Path] = []
+    if work_dir.is_dir():
+        for p in sorted(work_dir.rglob("*")):
+            rel = p.relative_to(work_dir)
+            if len(rel.parts) > 4 or any(part.startswith(".") for part in rel.parts):
+                continue
+            if p.is_file():
+                all_files.append(p)
+                sz = p.stat().st_size
+                lines.append(f"{sz:>12} bytes | {rel.as_posix()}")
+
+    lines.append("\n=== 2. 压缩文件完整性校验 (.gz) ===")
+    gz_files = [p for p in all_files if p.suffix == ".gz"]
+    if not gz_files:
+        lines.append("(无 .gz 文件)")
+    for gz in gz_files:
+        rel = gz.relative_to(work_dir).as_posix()
+        if gz.stat().st_size == 0:
+            lines.append(f"[CORRUPTED:0_BYTES] {rel}")
+            continue
+        try:
+            with gzip.open(gz, "rb") as fh:
+                while fh.read(1024 * 1024):
+                    pass
+            lines.append(f"[OK] {rel}")
+        except Exception as exc:
+            lines.append(f"[CORRUPTED] {rel} ({exc})")
+
+    lines.append("\n=== 3. 结果表行数分布与抽样 (.tsv/.csv/.txt/.bed/.vcf/.gff/.gtf) ===")
+    tabular_exts = {".tsv", ".csv", ".txt", ".bed", ".vcf", ".gff", ".gff3", ".gtf"}
+    by_ext: dict[str, list[tuple[int, Path]]] = collections.defaultdict(list)
+    for f in all_files:
+        if f.suffix.lower() in tabular_exts and "logs" not in f.relative_to(work_dir).parts:
+            with f.open("rb") as fh:
+                lcount = sum(buf.count(b"\n") for buf in iter(lambda: fh.read(1024 * 1024), b""))
+            by_ext[f.suffix.lower()].append((lcount, f))
+
+    for ext, items in sorted(by_ext.items()):
+        items.sort(key=lambda x: x[0])
+        counts = [c for c, _ in items]
+        empty_cnt = sum(1 for _, p in items if p.stat().st_size == 0)
+        lines.append(
+            f"[后缀分组 {ext}] 文件总数={len(items)} | 0字节空文件={empty_cnt} | "
+            f"行数 min={counts[0]}, median={int(statistics.median(counts))}, max={counts[-1]}"
+        )
+        sample_indices = sorted({0, len(items) // 2, len(items) - 1})
+        for idx in sample_indices:
+            cnt, fp = items[idx]
+            rel = fp.relative_to(work_dir).as_posix()
+            raw_lines = read_text_utf8(fp, lossy=True).splitlines()
+            head3 = [ln[:240] for ln in raw_lines[:3]]
+            tail2 = [ln[:240] for ln in raw_lines[-2:]] if len(raw_lines) > 3 else []
+            lines.append(f"--- SAMPLE FILE: {rel} (lines={cnt}, bytes={fp.stat().st_size}) ---")
+            lines.append("[HEAD 3]:\n" + "\n".join(head3))
+            if tail2:
+                lines.append("[TAIL 2]:\n" + "\n".join(tail2))
+
+    write_text_utf8_lf(probe_out, "\n".join(lines) + "\n")
+
+
 def harvest_and_audit(
     *,
     task_dir: Path,
@@ -214,8 +276,9 @@ def harvest_and_audit(
     agy_bin: str,
     agy_mode: str,
     reuse_probe: bool = False,
+    project_map_path: Path | None = None,
 ) -> str:
-    """零退出码后执行：采集折叠探针 -> 零额度物理断言 -> Neon 审核与归档（审核员无有效输出时仅重试审核员，绝不误判为 RETRY_CODE）"""
+    """零退出码后执行：采集折叠探针 -> Neon 结果审核与归档（审核员无有效输出时仅重试审核员，绝不误判为 RETRY_CODE）"""
     state_dir = task_dir / "state"
     spec_file = task_dir / "01_spec.md"
     probe_file = state_dir / "probe_summary.txt"
@@ -235,16 +298,19 @@ def harvest_and_audit(
             fetch_remote_probe(bridge, receipt, probe_file)
 
     probe_text = probe_file.read_text(encoding="utf-8-sig")
-    phys_errors = zero_token_physical_probe_gate(probe_text)
-    if phys_errors:
-        msg = "STATUS: RETRY_CODE\n\n[零额度物理探针直接拦截，未消耗审核员 Token]\n- " + "\n- ".join(phys_errors)
-        write_text_utf8_lf(audit_file, msg + "\n")
-        return "STATUS: RETRY_CODE"
 
     watch["phase"] = "AUDITING"
     save_watch_state(task_dir, watch)
 
     spec_text = spec_file.read_text(encoding="utf-8-sig")
+    scripts_digest = build_executed_scripts_digest(task_dir / "scripts", max_chars=4200)
+    smoke_file = state_dir / "smoke_test.md"
+    smoke_note = ""
+    if smoke_file.is_file():
+        smoke_txt = read_text_utf8(smoke_file, lossy=True).strip()
+        if smoke_txt:
+            smoke_note = f"\n\n=== state/smoke_test.md (含工程师偏差登记如有) ===\n{smoke_txt[:2000]}"
+
     verdict = ""
     last_raw_out = ""
     for audit_try in (1, 2):
@@ -268,10 +334,13 @@ def harvest_and_audit(
 
         packed_audit_input = (
             retry_note
-            + "请严格对照下方 01_spec.md 的硬性验收边界与实地采集的 probe_summary.txt 完成核验，"
+            + "请严格对照下方 01_spec.md 的硬性验收边界、实际签发脚本参数/命令摘录与实地采集的 probe_summary.txt 完成核验，"
             "直接输出完整的 02_audit_result.md 内容（首行必须是 STATUS: PASS / RETRY_CODE / ESCALATE_ARCHITECT；"
-            "当且仅当 STATUS: PASS 时，在末尾附 `=== ARCHIVE_NOTES ===` 给出 5~8 句结论、清理建议与下一步衔接）。\n\n"
+            "当且仅当 STATUS: PASS 时，在末尾附 `=== ARCHIVE_NOTES ===`〔含「实际执行 vs 原方案对账」与「核心结果、清理建议与下一步」〕"
+            "及紧随其后的 5 行 `=== PROJECT_MAP_ENTRY ===`）。\n\n"
             f"=== 01_spec.md ===\n{spec_text}\n\n"
+            f"=== 实际签发脚本参数与执行命令摘录 ===\n{scripts_digest}"
+            f"{smoke_note}\n\n"
             f"=== state/probe_summary.txt ===\n{probe_payload}"
         )
         last_raw_out = run_agy_agent(
@@ -295,14 +364,20 @@ def harvest_and_audit(
             )
 
     if verdict == "STATUS: PASS":
+        audit_body = audit_file.read_text(encoding="utf-8-sig")
         build_deterministic_readme(
             task_dir=task_dir,
             target=target,
             approved_sha256=watch.get("approved_sha256", ""),
             receipt=receipt,
-            audit_text=audit_file.read_text(encoding="utf-8-sig"),
+            audit_text=audit_body,
             probe_text=probe_text,
         )
+        eff_map = project_map_path or resolve_project_map_path(
+            task_dir,
+            spec_meta=parse_spec_header(spec_file) if spec_file.is_file() else None,
+        )
+        update_project_map_on_pass(task_dir, spec_file, audit_body, eff_map)
         watch["phase"] = "COMPLETED"
         save_watch_state(task_dir, watch)
         print(f"[全流程通过] 已生成归档报告: {task_dir / 'README.md'}")
