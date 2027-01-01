@@ -181,22 +181,64 @@ def run_co_pi_blueprint_review(
                 f"完整历程锚点（仅在历史压缩时回读）: {review_log_file}"
             )
 
-        last_co_pi_out = run_agy_agent(
-            role="co_pi",
-            model=co_pi_model,
-            thinking=AGY_EXHIGH_FLAG,
-            system_prompt_file=co_pi_prompt,
-            instruction=co_pi_instruction,
-            delta_instruction=co_pi_delta,
-            session_key="co_pi",
-            watch=watch,
-            task_dir=task_dir,
-            agy_bin=agy_bin,
-            agy_mode=agy_mode,
-        )
-        verdict = parse_co_pi_verdict(last_co_pi_out)
+        verdict = ""
+        for cp_try in (1, 2):
+            if cp_try == 1:
+                c_instr, c_delta = co_pi_instruction, co_pi_delta
+            else:
+                print(
+                    f"[Co-PI 格式重试] 第 {rnd}/{eff_max} 轮未解析到有效 STATUS 裁决（{verdict!r}），仅重试 Co-PI 一次...",
+                    flush=True,
+                )
+                retry_prefix = (
+                    "【格式重试提醒】你上一轮未输出有效首行状态码。"
+                    "本次禁止空回复或寒暄，首行必须严格输出 `STATUS: APPROVED` 或 `STATUS: REVISE`，全篇 ≤ 100 行。\n\n"
+                )
+                c_instr = retry_prefix + co_pi_instruction
+                c_delta = (retry_prefix + co_pi_delta) if co_pi_delta else None
+            last_co_pi_out = run_agy_agent(
+                role="co_pi",
+                model=co_pi_model,
+                thinking=AGY_EXHIGH_FLAG,
+                system_prompt_file=co_pi_prompt,
+                instruction=c_instr,
+                delta_instruction=c_delta,
+                session_key="co_pi",
+                watch=watch,
+                task_dir=task_dir,
+                agy_bin=agy_bin,
+                agy_mode=agy_mode,
+            )
+            verdict = parse_co_pi_verdict(last_co_pi_out)
+            if verdict in ("STATUS: APPROVED", "STATUS: REVISE"):
+                break
+
         log_blocks.append(f"## [Co-PI 第 {rnd}/{eff_max} 轮审查 | {verdict or 'UNPARSED'}]\n{last_co_pi_out.strip()}")
         write_text_utf8_lf(review_log_file, "\n\n".join(log_blocks) + "\n")
+
+        if verdict not in ("STATUS: APPROVED", "STATUS: REVISE"):
+            if rnd == 1:
+                meta = {
+                    "completed": False,
+                    "skipped": True,
+                    "rounds": 1,
+                    "verdict": "INVALID_OUTPUT",
+                    "model": co_pi_model,
+                    "log_file": str(review_log_file),
+                    "updated_at": now_iso(),
+                }
+                watch["co_pi_review"] = meta
+                save_watch_state(task_dir, watch)
+                print(
+                    "[Co-PI 告警] 连续 2 次未返回有效 STATUS: APPROVED/REVISE，直接保留架构师阶段二蓝图，不浪费额外轮次。",
+                    flush=True,
+                )
+                return draft_text, meta
+            print(
+                f"[Co-PI 告警] 第 {rnd}/{eff_max} 轮连续 2 次未返回有效 STATUS 裁决，停止继续迭代并交架构师合并已有补丁。",
+                flush=True,
+            )
+            break
 
         if verdict == "STATUS: APPROVED":
             converged = True

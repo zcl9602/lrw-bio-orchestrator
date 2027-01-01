@@ -472,6 +472,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
             # AUDIT_ERROR 或任何无法识别的空/异常输出：严禁打回已通过审核的代码或重提作业
             watch["phase"] = "AUDIT_ERROR"
             save_watch_state(task_dir, watch)
+            update_project_map_on_escalation(task_dir, spec_file, project_map_path, "结果审核异常 (AUDIT_ERROR)")
             print(
                 f"\n[异常] {task_dir.name}: 结果审核员未返回有效裁决（verdict={verdict!r}），已置为 AUDIT_ERROR 并中止。\n"
                 f"  - 作业已以 exit=0 完成且探针已保留，未打回已通过审核的代码，也不会重提集群作业。\n"
@@ -854,6 +855,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                     )
                     if escalation_file.is_file():
                         record_plugin_feedback_if_flagged(task_dir, "architect_diagnose", read_text_utf8(escalation_file, lossy=True))
+                    update_project_map_on_escalation(task_dir, spec_file, project_map_path, "静态代码审核或自测超限")
                     print(
                         f"\n[已交架构师诊断] 请勿在主对话手改 scripts/、直接上传脚本或绕开守护脚本提交作业。\n"
                         f"  - 若 {escalation_file.name} 判定为纯工程/代码问题，请直接运行:\n"

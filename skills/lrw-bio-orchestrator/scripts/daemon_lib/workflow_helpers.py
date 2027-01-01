@@ -276,6 +276,27 @@ def collect_local_probe(work_dir: Path, probe_out: Path) -> None:
             if tail2:
                 lines.append("[TAIL 2]:\n" + "\n".join(tail2))
 
+    lines.append("\n=== 4. 关键非表格交付文件抽检 (.json/.md/.pdf/.png/.svg/.fa/.fasta/.nwk/.rds/.bam) ===")
+    nontab_exts = {".json", ".md", ".pdf", ".png", ".svg", ".fa", ".fasta", ".nwk", ".rds", ".bam"}
+    res_dir = work_dir / "results"
+    nt_files = [
+        p for p in all_files
+        if p.suffix.lower() in nontab_exts
+        and (not res_dir.is_dir() or res_dir in p.parents)
+        and "logs" not in p.relative_to(work_dir).parts
+    ][:60]
+    if not nt_files:
+        lines.append("(无此类交付文件)")
+    else:
+        for nf in nt_files:
+            rel = nf.relative_to(work_dir).as_posix()
+            sz = nf.stat().st_size
+            lines.append(f"[DELIVERABLE] {rel} ({sz} bytes)")
+            if nf.suffix.lower() in (".json", ".md") and 0 < sz <= 4096:
+                excerpt = [ln[:240] for ln in read_text_utf8(nf, lossy=True).splitlines()[:20]]
+                if excerpt:
+                    lines.extend(excerpt)
+
     write_text_utf8_lf(probe_out, "\n".join(lines) + "\n")
 
 

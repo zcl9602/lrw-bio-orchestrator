@@ -661,6 +661,7 @@ def run_agy_agent(
                     env=utf8_child_env(),
                     capture_output=True,
                     text=False,
+                    timeout=run_timeout,
                 )
                 raw_stdout = decode_bytes_safe(res.stdout)
                 raw_stderr = decode_bytes_safe(res.stderr)

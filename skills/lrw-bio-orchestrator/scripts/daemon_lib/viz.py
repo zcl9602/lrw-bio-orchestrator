@@ -178,7 +178,7 @@ def run_visual_designer_workflow(
         f"MODE = DESIGN_AND_PLOT\n"
         f"目标执行后端: BACKEND={target['backend']}\n"
         + (f"【用户最新审美要求/修改反馈（必须优先满足并同步更新至 PLAYBOOK_UPDATE）】:\n{feedback}\n\n" if feedback else "")
-        + "请基于下方真实结果数据与本地 CNS 审美手册，在 `scripts/viz_run.py` 或 `scripts/viz_run.R`（远程 lrw 请提供统一入口 `scripts/viz_run.sh` 调用对应 Rscript/python3 绝对路径，将所有 PDF/PNG/plot_data.tsv 输出到当前工作目录 `results/figures/` 下）中编写 2~3 套不同呈现维度的 CNS 顶刊级可视化方案，"
+        + "请基于下方真实结果数据与本地 CNS 审美手册（严禁对下方已内联的审美手册、环境档案、01_spec.md、02_audit_result.md 与 probe_summary.txt 重复调用 read_file），在 `scripts/viz_run.py` 或 `scripts/viz_run.R`（远程 lrw 请提供统一入口 `scripts/viz_run.sh` 调用对应 Rscript/python3 绝对路径，将所有 PDF/PNG/plot_data.tsv 输出到当前工作目录 `results/figures/` 下）中编写 2~3 套不同呈现维度的 CNS 顶刊级可视化方案，"
         "并在输出文本中包含 `=== VISUAL_RATIONALE ===`、`=== DESIGN_ARCHIVE_ENTRY ===`"
         + (" 以及更新后的 `=== PLAYBOOK_UPDATE ===`" if feedback else "（如有新审美提炼可附 `=== PLAYBOOK_UPDATE ===`）")
         + "。\n\n"
@@ -307,9 +307,21 @@ def run_visual_designer_workflow(
                         if vres.get("job_id")
                         else {"backend": "lrw", "handle_type": "ssh_task", "workspace_id": ws_id, "task_id": str(vres["task_id"])}
                     )
-                    waited, unknowns = 0, 0
+                    waited, unknowns, poll_errors = 0, 0, 0
                     while True:
-                        snap = query_lrw_job_once(bridge, rec, tail_lines=120)
+                        try:
+                            snap = query_lrw_job_once(bridge, rec, tail_lines=120)
+                            poll_errors = 0
+                        except Exception as exc:
+                            poll_errors += 1
+                            if poll_errors >= 3 or waited >= 1800:
+                                print(f"[远程美工告警] 绘图任务连续 {poll_errors} 次轮询异常，跳过自动拉回 ({exc})", flush=True)
+                                poll_aborted = True
+                                break
+                            print(f"[远程美工轮询抖动重试 {poll_errors}/3] {exc}", flush=True)
+                            time.sleep(15)
+                            waited += 15
+                            continue
                         if snap.get("done"):
                             v_rc = snap.get("exit_code")
                             if v_rc not in (0, None):

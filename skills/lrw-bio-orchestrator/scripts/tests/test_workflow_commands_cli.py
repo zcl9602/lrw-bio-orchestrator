@@ -836,6 +836,44 @@ class TestCoPiReviewLoop(unittest.TestCase):
                 commands.cmd_debate(args_on)
             mocked_copi_again.assert_not_called()
 
+    def test_co_pi_invalid_output_retries_once_then_skips_and_local_probe_section4(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prompts_dir, _ = _setup_minimal_prompts_and_servers(root)
+            tdir = root / "t_copi_bad"
+            tdir.mkdir()
+            watch: dict[str, object] = {"phase": "DEBATING"}
+            draft = "STATUS: DEBATE [阶段二：方法细节确认]\n## Original\n"
+            with mock.patch.object(co_pi, "run_agy_agent", side_effect=["", "no status header"]) as mocked:
+                out, meta = co_pi.run_co_pi_blueprint_review(
+                    task_dir=tdir,
+                    draft_text=draft,
+                    req_text="Req",
+                    debate_text="Stage 1",
+                    docs_text="env",
+                    hint_block="local",
+                    pm_block="",
+                    prompts_dir=prompts_dir,
+                    watch=watch,
+                )
+            self.assertEqual(mocked.call_count, 2)
+            self.assertEqual(out, draft)
+            self.assertTrue(meta["skipped"])
+            self.assertEqual(meta["verdict"], "INVALID_OUTPUT")
+
+            # Verify collect_local_probe includes Section 4 non-tabular deliverables & small JSON excerpt
+            wdir = root / "local_ws"
+            (wdir / "results").mkdir(parents=True)
+            (wdir / "results" / "summary.json").write_text('{"pass": true, "n": 12}\n', encoding="utf-8")
+            (wdir / "results" / "fig1.pdf").write_bytes(b"%PDF-1.4\n")
+            probe_out = root / "probe_summary.txt"
+            workflow_helpers.collect_local_probe(wdir, probe_out)
+            ptxt = probe_out.read_text(encoding="utf-8")
+            self.assertIn("=== 4. 关键非表格交付文件抽检", ptxt)
+            self.assertIn("[DELIVERABLE] results/summary.json", ptxt)
+            self.assertIn('"n": 12', ptxt)
+            self.assertIn("[DELIVERABLE] results/fig1.pdf", ptxt)
+
 
 if __name__ == "__main__":
     unittest.main()
