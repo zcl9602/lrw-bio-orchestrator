@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from .agy_client import run_agy_agent
 from .backends import query_lrw_job_once
+from .env_probe import extract_relevant_server_doc
 from .core import (
     AGY_EXHIGH_FLAG,
     MODEL_VISUAL_DESIGNER,
@@ -159,7 +160,11 @@ def run_visual_designer_workflow(
     probe_txt = (task_dir / "state" / "probe_summary.txt").read_text(encoding="utf-8-sig") if (task_dir / "state" / "probe_summary.txt").is_file() else "(尚无探针摘要)"
     audit_txt = (task_dir / "02_audit_result.md").read_text(encoding="utf-8-sig") if (task_dir / "02_audit_result.md").is_file() else ""
     readme_txt = (task_dir / "README.md").read_text(encoding="utf-8-sig") if (task_dir / "README.md").is_file() else ""
-    srv_txt = server_doc.read_text(encoding="utf-8-sig") if server_doc.is_file() else ""
+    spec_txt = spec_file.read_text(encoding="utf-8-sig") if spec_file.is_file() else ""
+    srv_txt = extract_relevant_server_doc(
+        server_doc,
+        f"{spec_txt}\n{audit_txt}\nRscript python3 matplotlib ggplot2 patchwork cowplot ggrepel cairo pdf png",
+    )
     feedback = getattr(args, "feedback", None) or ""
 
     recent_arch = "\n".join(archive_file.read_text(encoding="utf-8-sig").splitlines()[-60:])
@@ -180,7 +185,7 @@ def run_visual_designer_workflow(
         f"=== 本地持久审美手册 (cns_style_playbook.md) ===\n{playbook_file.read_text(encoding='utf-8-sig')}\n\n"
         f"=== 近期出图经验归档尾部 ===\n{recent_arch}\n\n"
         f"=== 目标环境已验证软件档案 ({server_doc.name}) ===\n{srv_txt}\n\n"
-        f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig') if spec_file.is_file() else ''}\n\n"
+        f"=== 01_spec.md ===\n{spec_txt}\n\n"
         f"=== 02_audit_result.md / README.md ===\n{audit_txt}\n{readme_txt[:3000]}\n\n"
         f"=== 真实输出文件与表头抽样探针 (probe_summary.txt) ===\n{probe_txt}"
     )

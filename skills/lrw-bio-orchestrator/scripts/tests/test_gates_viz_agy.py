@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import sys
@@ -14,20 +15,22 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from daemon_lib import agy_client, backends, core, smoke_remote, viz  # noqa: E402
+from daemon_lib import agy_client, backends, core, smoke_remote, state, viz  # noqa: E402
 
 
 class TestRuntimeEntryScripts(unittest.TestCase):
     def test_remote_entry_scripts_traps_and_smoke_exclusions(self) -> None:
         smoke_sh = smoke_remote.build_remote_smoke_entry_sh()
         self.assertIn("trap 'rm -f \"$TASK_ROOT/smoke_test/._run_smoke_lf.sh\"' EXIT", smoke_sh)
-        self.assertIn('for _sf in "$TASK_ROOT"/scripts/*.sh; do', smoke_sh)
+        self.assertIn('find "$TASK_ROOT/scripts" -type f -name \'*.sh\'', smoke_sh)
         self.assertIn('bash -n "$_sf" || exit 78', smoke_sh)
+        self.assertIn('python3 -m py_compile "$_pf" || exit 78', smoke_sh)
 
         daemon_sh = backends.build_remote_daemon_entry_sh({"run.sh": "abc"}, "#!/usr/bin/env bash\n")
         self.assertIn("trap 'rm -f \"$TASK_ROOT/scripts/._run_lf.sh\"' EXIT", daemon_sh)
+        self.assertIn("关键非表格交付文件抽检", daemon_sh)
         find_lines = [ln for ln in daemon_sh.splitlines() if ln.strip().startswith("find ")]
-        self.assertEqual(len(find_lines), 3)
+        self.assertGreaterEqual(len(find_lines), 4)
         for fln in find_lines:
             self.assertIn('-not -path "$TASK_ROOT/smoke_test*"', fln)
 
@@ -394,6 +397,133 @@ class TestAgyClient(unittest.TestCase):
                 rev_round=2,
             )
             self.assertFalse(pack_big["use_incremental"])
+
+    def test_cross_tier_session_reuse_and_idle_ttl_rollover(self) -> None:
+        self.assertEqual(core.model_family_base("gemini-4-neon-high"), "gemini-4-neon")
+        self.assertEqual(core.model_family_base("gemini-4-neon-medium"), "gemini-4-neon")
+        self.assertNotEqual(core.model_family_base("gemini-4-neon-high"), core.model_family_base("gemini-helium-xhigh"))
+
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        fresh_ts = (now_utc - dt.timedelta(minutes=5)).isoformat(timespec="seconds")
+        stale_ts = (now_utc - dt.timedelta(minutes=120)).isoformat(timespec="seconds")
+
+        # 1. Warm session across neon high -> neon medium reuses the same conversation_id
+        watch_warm = {
+            "conversations": {
+                "code_reviewer": {"id": "rev-warm-001", "model": "gemini-4-neon-high", "updated_at": fresh_ts}
+            }
+        }
+        warm_cid, exp_cid, idle_s = state.get_saved_conversation_state(watch_warm, "code_reviewer", "gemini-4-neon-medium")
+        self.assertEqual(warm_cid, "rev-warm-001")
+        self.assertIsNone(exp_cid)
+        self.assertIsNotNone(idle_s)
+        # Different model family must not match
+        self.assertEqual(
+            state.get_saved_conversation_state(watch_warm, "code_reviewer", "gemini-helium-xhigh"),
+            (None, None, None),
+        )
+
+        # 2. Idle-expired session (>55 min) returns expired_cid instead of warm_cid
+        watch_stale = {
+            "conversations": {
+                "engineer": {"id": "eng-stale-999", "model": "gemini-helium-xhigh", "updated_at": stale_ts}
+            }
+        }
+        warm_cid2, exp_cid2, idle_s2 = state.get_saved_conversation_state(watch_stale, "engineer", "gemini-helium-xhigh")
+        self.assertIsNone(warm_cid2)
+        self.assertEqual(exp_cid2, "eng-stale-999")
+        self.assertIsNotNone(idle_s2)
+        assert idle_s2 is not None
+        self.assertGreater(idle_s2, 3300)
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            rev_prompt = tdir / "bio-code-reviewer.md"
+            rev_prompt.write_text("# reviewer\n", encoding="utf-8")
+            eng_prompt = tdir / "bio-engineer.md"
+            eng_prompt.write_text("# engineer\n", encoding="utf-8")
+
+            # Verify run_agy_agent resumes rev-warm-001 when tier drops high -> medium
+            seen_cmds: list[list[str]] = []
+            seen_prompts: list[str] = []
+
+            def _fake_stream(*, cmd: list[str], stdin_bytes: bytes, cwd: Path, role: str):
+                seen_cmds.append(cmd)
+                payload = json.loads(stdin_bytes.decode("utf-8"))
+                seen_prompts.append(payload["message"]["content"])
+                return 0, "STATUS: APPROVED\n- ok", "", {"status": "SUCCESS", "response": "STATUS: APPROVED\n- ok", "conversation_id": "rev-warm-001"}
+
+            with (
+                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "AGY_CMD_TEMPLATE"}, clear=True),
+                mock.patch.object(agy_client, "_run_agy_stream_json_live", side_effect=_fake_stream),
+            ):
+                agy_client.run_agy_agent(
+                    role="code_reviewer",
+                    model="neon",
+                    thinking="medium",
+                    system_prompt_file=rev_prompt,
+                    instruction="FULL_FALLBACK",
+                    delta_instruction="DELTA_REVIEW",
+                    session_key="code_reviewer",
+                    watch=watch_warm,
+                    task_dir=tdir,
+                    agy_bin="agy",
+                    agy_mode="stdin",
+                )
+            self.assertEqual(len(seen_cmds), 1)
+            self.assertIn("--conversation", seen_cmds[0])
+            self.assertIn("rev-warm-001", seen_cmds[0])
+            self.assertIn("gemini-4-neon-medium", seen_cmds[0])
+            self.assertIn("DELTA_REVIEW", seen_prompts[0])
+            self.assertNotIn("FULL_FALLBACK", seen_prompts[0])
+
+            # Verify run_agy_agent opens fresh session with @[conversation:eng-stale-999] on idle expiry
+            seen_cmds.clear()
+            seen_prompts.clear()
+
+            def _fake_stream_fresh(*, cmd: list[str], stdin_bytes: bytes, cwd: Path, role: str):
+                seen_cmds.append(cmd)
+                payload = json.loads(stdin_bytes.decode("utf-8"))
+                seen_prompts.append(payload["message"]["content"])
+                return 0, "fixed", "", {"status": "SUCCESS", "response": "fixed", "conversation_id": "eng-fresh-002"}
+
+            with (
+                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "AGY_CMD_TEMPLATE"}, clear=True),
+                mock.patch.object(agy_client, "_run_agy_stream_json_live", side_effect=_fake_stream_fresh),
+            ):
+                agy_client.run_agy_agent(
+                    role="engineer",
+                    model="helium",
+                    thinking="xhigh",
+                    system_prompt_file=eng_prompt,
+                    instruction="FRESH_SPEC_AND_ERROR",
+                    delta_instruction="STALE_DELTA",
+                    session_key="engineer",
+                    watch=watch_stale,
+                    task_dir=tdir,
+                    agy_bin="agy",
+                    agy_mode="stdin",
+                )
+            self.assertEqual(len(seen_cmds), 1)
+            self.assertNotIn("--conversation", seen_cmds[0])
+            self.assertIn("--print-timeout", seen_cmds[0])
+            self.assertIn("--settings", seen_cmds[0])
+            self.assertIn("@[conversation:eng-stale-999]", seen_prompts[0])
+            self.assertIn("严禁调用任何 lrworkspace MCP 工具", seen_prompts[0])
+            self.assertIn("FRESH_SPEC_AND_ERROR", seen_prompts[0])
+            self.assertEqual(watch_stale["conversations"]["engineer"]["id"], "eng-fresh-002")
+
+            # Verify max_turns triggers rollover even inside the warm cache window, and subagent summary section is stripped
+            stripped = core.strip_subagent_summary_section("Body line\n\n## 向主界面同步摘要协议\nSubagent only text\n")
+            self.assertEqual(stripped, "Body line")
+            watch_many_turns = {
+                "conversations": {
+                    "engineer": {"id": "eng-long-777", "model": "gemini-helium-xhigh", "turns": 6, "updated_at": fresh_ts}
+                }
+            }
+            w_cid, e_cid, _ = state.get_saved_conversation_state(watch_many_turns, "engineer", "gemini-helium-xhigh")
+            self.assertIsNone(w_cid)
+            self.assertEqual(e_cid, "eng-long-777")
 
 
 if __name__ == "__main__":

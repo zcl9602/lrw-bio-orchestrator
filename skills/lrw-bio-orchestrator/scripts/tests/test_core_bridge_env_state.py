@@ -166,6 +166,10 @@ class TestEnvProbe(unittest.TestCase):
         snap = {
             "programs": [
                 {"name": "samtools", "path": "/opt/bio/bin/samtools", "version": "1.19"},
+                {"name": "awk", "path": "/usr/bin/awk"},
+                {"name": "ControlPanel", "path": "/usr/bin/ControlPanel"},
+                {"name": "ModemManager", "path": "/usr/sbin/ModemManager"},
+                {"name": "mmls", "path": "/usr/lpp/mmfs/bin/mmls"},
                 {"name": "badrel", "path": "bin/badrel"},
             ],
             "runtimes": [
@@ -174,11 +178,35 @@ class TestEnvProbe(unittest.TestCase):
             "tools": {"legacy_tool": "/usr/local/bin/legacy_tool"},
         }
         cnt = env_probe._parse_workspace_env_snapshot(snap, found)
-        self.assertEqual(cnt, 3)
+        self.assertEqual(cnt, 4)
         self.assertEqual(found["samtools"], "/opt/bio/bin/samtools")
+        self.assertEqual(found["awk"], "/usr/bin/awk")
         self.assertEqual(found["python3"], "/opt/pixi/bin/python3")
         self.assertEqual(found["legacy_tool"], "/usr/local/bin/legacy_tool")
         self.assertNotIn("badrel", found)
+        self.assertNotIn("ControlPanel", found)
+        self.assertNotIn("ModemManager", found)
+        self.assertNotIn("mmls", found)
+
+        # Verify extract_relevant_server_doc trims bloated server profiles to task-relevant entries
+        with tempfile.TemporaryDirectory() as td_trim:
+            bloated = Path(td_trim) / "huge.md"
+            tool_lines = [f"- sysjunk_{i}: /usr/bin/sysjunk_{i}" for i in range(300)]
+            tool_lines.extend([
+                "- hyphy: /opt/bio/bin/hyphy",
+                "- iqtree3: /opt/bio/bin/iqtree3",
+                "- pixi: /opt/pixi/bin/pixi",
+            ])
+            bloated.write_text(
+                "# Server Profile: huge\n- BACKEND: lrw\n- SCHEDULER: slurm\n\n"
+                "## 已验证软件二进制绝对路径\n" + "\n".join(tool_lines) + "\n",
+                encoding="utf-8",
+            )
+            trimmed = env_probe.extract_relevant_server_doc(bloated, "Run hyphy and iqtree3 on codons")
+            self.assertIn("- hyphy: /opt/bio/bin/hyphy", trimmed)
+            self.assertIn("- iqtree3: /opt/bio/bin/iqtree3", trimmed)
+            self.assertIn("- pixi: /opt/pixi/bin/pixi", trimmed)
+            self.assertNotIn("sysjunk_42", trimmed)
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -334,6 +362,29 @@ class TestCoreAndState(unittest.TestCase):
                 state.save_watch_state(tdir, {"phase": "RUNNING", "attempt": 1})
             self.assertEqual(list((tdir / "state").glob("job_watch.*.tmp")), [])
 
+            # denoise_log_text handles max_lines <= 20 cleanly without slice inversion/duplication
+            many = "\n".join(f"log_line_{i:03d}" for i in range(60))
+            out15 = state.denoise_log_text(many, max_lines=15)
+            out_lines = out15.splitlines()
+            self.assertLessEqual(len(out_lines), 16)
+            self.assertEqual(out_lines[0], "log_line_000")
+            self.assertEqual(out_lines[-1], "log_line_059")
+            self.assertEqual(out15.count("log_line_010"), 0)
+
+            # TaskProcessLock blocks live foreign PID and reclaims dead PID
+            lock_f = tdir / "state" / "daemon.lock"
+            lock_f.write_text(json.dumps({"pid": 999999, "acquired_at": "2026-01-01T00:00:00Z"}), encoding="utf-8")
+            with (
+                mock.patch.object(state, "is_local_pid_alive", return_value=True),
+                self.assertRaisesRegex(RuntimeError, "已拒绝双开"),
+            ):
+                with state.TaskProcessLock(tdir):
+                    pass
+            with mock.patch.object(state, "is_local_pid_alive", return_value=False):
+                with state.TaskProcessLock(tdir):
+                    self.assertTrue(lock_f.is_file())
+            self.assertFalse(lock_f.exists())
+
 
 class TestBackendsAndSmokeRemote(unittest.TestCase):
     def test_launch_lrw_job_submit_only_auto_and_unknown_persistence(self) -> None:
@@ -441,7 +492,7 @@ class TestBackendsAndSmokeRemote(unittest.TestCase):
             ssh_run_args = [c[0][1] for c in bridge_ssh.call_tool.call_args_list if c[0][0] == "workspace_run"][0]
             self.assertEqual(ssh_run_args["compute_node"], "cn07")
 
-            # Verify submit mem normalization (plugin strips GB -> G; local omits mem)
+            # Verify unified global mem/time policy: default omitted when unspecified; normalized when explicitly provided
             captured_batches: list[dict[str, object]] = []
             bridge_mem = mock.MagicMock()
 
@@ -454,13 +505,15 @@ class TestBackendsAndSmokeRemote(unittest.TestCase):
                 raise AssertionError(name)
 
             bridge_mem.call_tool.side_effect = _mem_calls
+            target_default = {"backend": "lrw", "workspace": "hpc_sub", "work_subdir": "tasks/demo", "lrw_route": "submit", "batch": {"cpu": 2}}
+            smoke_remote.run_remote_smoke_test(bridge_mem, ws_submit, tdir, target_default, smoke_file)
+            self.assertNotIn("mem", captured_batches[0])
+            self.assertNotIn("time", captured_batches[0])
+
             target_mem = {"backend": "lrw", "workspace": "hpc_sub", "work_subdir": "tasks/demo", "lrw_route": "submit", "batch": {"cpu": 2, "mem": "16GB"}}
             smoke_remote.run_remote_smoke_test(bridge_mem, ws_submit, tdir, target_mem, smoke_file)
-            self.assertEqual(len(captured_batches), 1)
-            if IS_PLUGIN_COPY:
-                self.assertEqual(captured_batches[0].get("mem"), "16G")
-            else:
-                self.assertNotIn("mem", captured_batches[0])
+            self.assertEqual(captured_batches[1].get("mem"), "16G")
+            self.assertNotIn("time", captured_batches[1])
 
 
 if __name__ == "__main__":

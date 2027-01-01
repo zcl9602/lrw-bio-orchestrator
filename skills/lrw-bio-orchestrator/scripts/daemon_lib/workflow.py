@@ -9,6 +9,7 @@ from .agy_client import (
     build_incremental_review_pack,
     load_review_baseline,
     pack_files_for_single_turn_review,
+    pack_scripts_only_for_review,
     read_first_status_line,
     run_agy_agent,
     save_review_baseline,
@@ -32,6 +33,7 @@ from .env_probe import (
     auto_probe_local_environment,
     auto_probe_lrw_environment,
     build_architect_env_index,
+    extract_relevant_server_doc,
     harvest_engineer_env_updates,
     parse_need_env_probe,
     server_doc_needs_bootstrap,
@@ -45,8 +47,9 @@ from .project_map import (
     update_project_map_on_escalation,
     update_project_map_on_start,
 )
-from .smoke_remote import check_engineer_smoke_test, run_remote_smoke_test
+from .smoke_remote import check_engineer_smoke_test, format_smoke_script_excerpt, run_remote_smoke_test
 from .state import (
+    TaskProcessLock,
     build_effective_target,
     calc_scripts_sha256,
     list_clean_script_files,
@@ -105,15 +108,16 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
 
     bridge: LrwMcpBridge | None = None
     ws_info: dict[str, Any] = {}
-    try:
-        # Step 0: 在唤醒架构师前自动探测并维护本地/远程集群环境档案（无需人工手填 servers/*.md）
+    with TaskProcessLock(task_dir):
+      try:
+        # Step 0: 在唤醒架构师前自动探测并维护目标环境档案（显式 lrw 时跳过多余本机探测）
         servers_dir.mkdir(parents=True, exist_ok=True)
         local_doc_default = servers_dir / "local.md"
-        if getattr(args, "refresh_env", False) or server_doc_needs_bootstrap(local_doc_default):
-            auto_probe_local_environment(local_doc_default)
-
         pre_backend = cli_overrides.get("backend")
         pre_ws = cli_overrides.get("workspace")
+        if pre_backend != "lrw" and not pre_ws:
+            if getattr(args, "refresh_env", False) or server_doc_needs_bootstrap(local_doc_default):
+                auto_probe_local_environment(local_doc_default)
         if (pre_backend == "lrw" or pre_ws) and discover_lrw_mcp_binary(args.mcp_bin):
             bridge = LrwMcpBridge(args.mcp_bin)
             if not pre_ws:
@@ -517,13 +521,19 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                 per_file_sha = {}
                 smoke_file = state_dir / "smoke_test.md"
                 smoke_nudge_used = False
-                for rev_round in range(1, max_static + 1):
+                rev_round = 0
+                smoke_retries = 0
+                max_smoke_retries = max(4, max_static)
+                eng_iter = 0
+                max_eng_iters = max_static + max_smoke_retries
+                while rev_round < max_static and eng_iter < max_eng_iters:
+                    eng_iter += 1
                     watch["phase"] = "CODE_WRITING"
                     save_watch_state(task_dir, watch)
 
                     # Helium 默认固定 xhigh（禁用 high）；终轮死锁才升 Neon (high) 或可选 Carbon 救援
                     eng_model = args.engineer_model
-                    if attempt == 1 and rev_round == 1:
+                    if attempt == 1 and eng_iter == 1:
                         eng_thinking = AGY_EXHIGH_FLAG if _is_helium_model(eng_model) else "medium"
                     elif attempt >= max_retries and rev_round >= max_static - 1:
                         if getattr(args, "allow_carbon_rescue", False):
@@ -565,10 +575,9 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                             f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig')}"
                         ),
                         delta_instruction=(
-                            f"【续聊增量返工 | attempt={attempt}, review_round={rev_round}】\n"
+                            f"【续聊增量返工 | attempt={attempt}, iter={eng_iter}, review_round={rev_round}】\n"
                             f"后端: BACKEND={target['backend']} (LRW_ROUTE={target['lrw_route']})\n"
                             f"修改背景与要求:\n{feedback_context}\n\n"
-                            f"{smoke_req}\n"
                             f"锚点路径（若历史已压缩请先回读）: spec={spec_file} | scripts={scripts_dir} | env={server_doc} | smoke={smoke_file}"
                         ),
                         session_key=eng_session_key,
@@ -581,19 +590,26 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                     pre_hash, per_file_sha = calc_scripts_sha256(scripts_dir)
                     if not pre_hash:
                         feedback_context = "错误：scripts/ 下未检测到任何脚本文件，请在 scripts/ 下写入代码。"
+                        smoke_retries += 1
+                        if smoke_retries >= max_smoke_retries:
+                            break
                         continue
 
-                    # 实际运行环境 smoke_test（本地核验工程师报告；远端自动上传 run_smoke.sh 至集群实跑）
+                    # 实际运行环境 smoke_test（失败独立计入 smoke_retries，不挤压正式代码审核轮次）
                     smoke_state = "pass"
                     if target["backend"] == "local":
                         smoke_state, smoke_err = check_engineer_smoke_test(smoke_file, scripts_dir)
                         if smoke_state == "fail":
-                            print("[自测拦截] 本地 smoke_test 未通过，直接打回工程师修复。")
+                            smoke_retries += 1
+                            print(f"[自测拦截] 本地 smoke_test 未通过 ({smoke_retries}/{max_smoke_retries})，直接打回工程师修复。")
                             feedback_context = smoke_err or "smoke_test 未通过，请修复后重跑。"
+                            if smoke_retries >= max_smoke_retries:
+                                break
                             continue
-                        if smoke_state in ("missing", "stale") and not smoke_nudge_used and rev_round < max_static:
+                        if smoke_state in ("missing", "stale") and not smoke_nudge_used and smoke_retries < max_smoke_retries:
                             smoke_nudge_used = True
-                            print(f"[自测拦截] 本地 smoke_test 状态={smoke_state}，打回工程师补跑极小数据测试。")
+                            smoke_retries += 1
+                            print(f"[自测拦截] 本地 smoke_test 状态={smoke_state} ({smoke_retries}/{max_smoke_retries})，打回工程师补跑极小数据测试。")
                             feedback_context = smoke_err or "请在实际本地环境补跑极小数据 smoke_test 并写入 state/smoke_test.md。"
                             continue
                         if smoke_state in ("missing", "stale"):
@@ -601,11 +617,14 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                     else:
                         smoke_sh = state_dir / "smoke_test" / "run_smoke.sh"
                         if not smoke_sh.is_file():
-                            print("[自测拦截] 缺少 state/smoke_test/run_smoke.sh，打回工程师补写远端冒烟脚本。")
+                            smoke_retries += 1
+                            print(f"[自测拦截] 缺少 state/smoke_test/run_smoke.sh ({smoke_retries}/{max_smoke_retries})，打回工程师补写远端冒烟脚本。")
                             feedback_context = (
                                 "BACKEND=lrw 下 smoke_test 必须在远端实际运行环境执行，请在 state/smoke_test/run_smoke.sh 中编写极小数据冒烟测试脚本"
                                 "（使用 ./scripts/...、./smoke_test/inputs/...、./smoke_test/outputs/... 与 servers/*.md 中的真实工具绝对路径；严禁放进 scripts/ 或正式 results/）。"
                             )
+                            if smoke_retries >= max_smoke_retries:
+                                break
                             continue
                         if getattr(args, "dry_run", False):
                             smoke_state = "dry_run"
@@ -618,17 +637,21 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                             assert bridge is not None
                             smoke_ok, smoke_report = run_remote_smoke_test(bridge, ws_info, task_dir, target, smoke_file)
                             if not smoke_ok:
-                                print("[远端自测拦截] 远端实际环境 smoke_test 未通过，直接打回工程师修复。")
+                                smoke_retries += 1
+                                print(f"[远端自测拦截] 远端实际环境 smoke_test 未通过 ({smoke_retries}/{max_smoke_retries})，直接打回工程师修复。")
                                 feedback_context = (
-                                    f"远端实际运行环境 smoke_test 失败（第 {rev_round} 次），请结合以下真实日志修复脚本或 smoke_test 后重提交:\n"
+                                    f"远端实际运行环境 smoke_test 失败（第 {smoke_retries}/{max_smoke_retries} 次），请结合以下真实日志修复脚本或 smoke_test 后重提交:\n"
                                     f"{smoke_report}"
                                 )
+                                if smoke_retries >= max_smoke_retries:
+                                    break
                                 continue
 
                     if smoke_file.is_file():
                         record_plugin_feedback_if_flagged(task_dir, "engineer", read_text_utf8(smoke_file, lossy=True))
 
-                    # 首轮全量独立审码 + 返工增量复审（仅传 unified diff 与最新 smoke_test，显著提速省额度）
+                    # 首轮全量独立审码 + 返工增量复审（仅传相关环境子集与带行号源码，严禁审码员重复 read_file）
+                    rev_round += 1
                     watch["phase"] = "CODE_REVIEWING"
                     save_watch_state(task_dir, watch)
                     s_files = list_clean_script_files(scripts_dir)
@@ -640,6 +663,8 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                     )
                     if smoke_state == "stale":
                         smoke_context = f"[注意：该记录早于 scripts/ 最新修改]\n{smoke_context}"
+                    smoke_script_block = format_smoke_script_excerpt(state_dir, max_lines=180)
+                    smoke_full_context = f"{smoke_context}\n\n{smoke_script_block}" if smoke_script_block else smoke_context
 
                     prev_review_text = read_text_utf8(review_code_file, lossy=True) if review_code_file.is_file() else ""
                     baseline = load_review_baseline(state_dir)
@@ -649,7 +674,7 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                             scripts_dir=scripts_dir,
                             baseline_files=baseline["files"],
                             prev_review_text=prev_review_text,
-                            smoke_context=smoke_context,
+                            smoke_context=smoke_full_context,
                             server_doc=server_doc,
                             target_backend=target["backend"],
                             attempt=attempt,
@@ -672,19 +697,40 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                             flush=True,
                         )
                     else:
-                        # 首轮全量或大改回退全量：清掉旧审核会话确保独立无锚定，同时记录新会话供后续返工增量复用
-                        convs = watch.get("conversations")
-                        if isinstance(convs, dict) and "code_reviewer" in convs:
-                            convs.pop("code_reviewer", None)
-                            save_watch_state(task_dir, watch)
                         rev_thinking = "medium" if (total_lines < 80 and rev_round == 1) else "high"
+                        packed_review = pack_files_for_single_turn_review(spec_file, scripts_dir)
+                        srv_excerpt = extract_relevant_server_doc(server_doc, packed_review + "\n" + smoke_full_context)
                         rev_instruction = (
                             f"目标后端: BACKEND={target['backend']}\n"
-                            f"=== 环境档案 ({server_doc.name}) ===\n{server_doc.read_text(encoding='utf-8-sig')}\n\n"
-                            f"=== 工程师极小数据 smoke_test 记录 (state/smoke_test.md) ===\n{smoke_context}\n\n"
-                            + pack_files_for_single_turn_review(spec_file, scripts_dir)
+                            "【重要省额度提示】下方已完整内联 01_spec.md、本任务相关环境路径、smoke_test 记录/脚本以及全部 scripts/* 带行号源码。"
+                            "严禁对已内联文件再次调用 read_file 或 shell 重复读取！请尽量在 1～2 轮内直接输出最终裁决。\n\n"
+                            f"=== 环境档案摘要 ({server_doc.name}) ===\n{srv_excerpt}\n\n"
+                            f"=== 工程师极小数据 smoke_test 记录与脚本 ===\n{smoke_full_context}\n\n"
+                            + packed_review
                         )
-                        rev_delta = None
+                        if baseline is None:
+                            # 真正的首轮全量审码：清掉遗留旧会话，确保首轮独立无锚定
+                            convs = watch.get("conversations")
+                            if isinstance(convs, dict) and "code_reviewer" in convs:
+                                convs.pop("code_reviewer", None)
+                                save_watch_state(task_dir, watch)
+                            rev_delta = None
+                        else:
+                            # 大改/新增核心入口：保留同任务热审核会话以复用系统提示词 + 01_spec.md + 环境档案缓存，同时全量审视最新 scripts/
+                            rev_delta = (
+                                f"【全量复审（大改/新增核心入口，续用缓存上下文） | attempt={attempt}, review_round={rev_round} | BACKEND={target['backend']}】\n"
+                                "本轮 scripts/ 改动幅度较大或新增了核心入口脚本。请基于本会话已有的 01_spec.md 与环境档案，"
+                                "直接审视下方已内联的最新全量 scripts/ 与最新 smoke_test（严禁重复 read_file 已内联文件），尽量 1～2 轮输出最终裁决。\n"
+                                "首行仍必须严格输出 `STATUS: APPROVED` 或 `STATUS: REJECTED`。\n\n"
+                                f"=== 最新工程师 smoke_test 记录与脚本 ===\n{smoke_full_context}\n\n"
+                                + pack_scripts_only_for_review(scripts_dir)
+                                + f"\n\n锚点路径（如需核实上下文）: spec={spec_file} | env={server_doc} | scripts={scripts_dir}"
+                            )
+                            print(
+                                f"[全量复审(复用缓存)] 改动幅度较大（changed={inc_pack['changed_lines'] if inc_pack else 0} 行），"
+                                f"保留热审核会话复用 spec/env 缓存并重审全量 scripts/ | tier={rev_thinking}",
+                                flush=True,
+                            )
 
                     status_line = ""
                     for rev_try in (1, 2):
@@ -882,6 +928,6 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
         update_project_map_on_escalation(task_dir, spec_file, project_map_path, "熔断 (CIRCUIT_BROKEN)")
         print_plugin_feedback_reminder(task_dir)
         sys.exit(1)
-    finally:
+      finally:
         if bridge is not None:
             bridge.close()

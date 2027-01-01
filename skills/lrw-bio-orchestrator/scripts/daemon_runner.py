@@ -13,7 +13,7 @@
    - 提交后始终保持零 Token 后台持续轮询直至结束并自动验收归档（进程异常中断后可用 `resume <task_dir>` 接管活动任务）；
    - 支持 `cancel <task_dir>` 终止正在排队的调度作业或后台进程。
 3. 省额度与高可靠防偷懒闭环：
-   - 4 个 AGY 推理角色完全不挂载远程 MCP（零工具 Schema 税、不掉登录态）；
+   - 守护进程独立管理远程 MCP 会话；无头 CLI 子会话注入禁调 `workspace_*` 硬约束、自动剥离无关系统命令与 subagent 摘要段，并内置缓存窗口与最大轮数防膨胀切换；
    - 实际运行环境极小数据 `smoke_test` 验证通过后，由跨底座异构代码审核员结合上下文统一审查规范与性能；
    - 审核前后联合 SHA256 哈希锁死 scripts/（远端启动前二次校验 sha256sum）；
    - 报错日志刷屏折叠去噪 + 多样本输出分布统计探针 + 结果审核与归档单轮二合一。
@@ -35,6 +35,7 @@ if _SCRIPTS_DIR not in sys.path:
 from daemon_lib.commands import (
     cmd_cancel,
     cmd_debate,
+    cmd_init,
     cmd_status,
     cmd_watch_array,
     cmd_workspaces,
@@ -88,8 +89,8 @@ def add_execution_override_flags(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("--compute-node", default=None, help="lrw 两跳 SSH 模式下显式指定计算节点主机名")
     p.add_argument("--cpu", type=int, default=None, help="显式指定调度提交每任务 CPU 核数 (自动启用 batch 提交)")
-    p.add_argument("--mem", default=None, help="显式指定调度提交内存 (如 32G)")
-    p.add_argument("--time-limit", default=None, help="显式指定调度作业墙钟时限 (如 12:00:00)")
+    p.add_argument("--mem", default=None, help="可选：默认留空不限制内存，仅当用户显式指定时传入 (如 32G)")
+    p.add_argument("--time-limit", default=None, help="可选：默认留空不限制墙钟，仅当用户显式指定时传入 (如 12:00:00)")
     p.add_argument("--partition", default=None, help="显式指定 Slurm 分区")
     p.add_argument("--queue", default=None, help="显式指定 PBS/Torque 队列")
     p.add_argument("--maxcpu", type=int, default=None, help="array 模式下限制总并发 CPU 上限")
@@ -119,6 +120,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_ws = sub.add_parser("workspaces", help="列出本机执行环境与所有已注册 lrworkspace 远程工作区状态")
     add_common_flags(p_ws, suppress_defaults=True)
+
+    p_init = sub.add_parser("init", help="可选零 Token 起手工具：按需建目录、就绪探测并输出精简环境索引与 PROJECT_MAP.md 摘要")
+    add_common_flags(p_init, suppress_defaults=True)
+    p_init.add_argument("task_dir", nargs="?", default=None, help="可选：任务目录路径（省略时纯只读输出环境与项目地图，不新建目录）")
+    p_init.add_argument("--backend", choices=["auto", "local", "lrw"], default="auto", help="目标后端: local / lrw / auto")
+    p_init.add_argument("--workspace", default=None, help="lrw 模式下工作区名称或 UUID")
+    p_init.add_argument("--server-doc", default=None, help="可选：显式指定环境档案名")
+    p_init.add_argument("--project-dir", default=None, help="未传 task_dir 时用于定位 PROJECT_MAP.md 的项目目录")
+    p_init.add_argument("--project-map", default=None, help="显式指定 PROJECT_MAP.md 路径")
+    p_init.add_argument("--refresh-env", action="store_true", help="强制重新探测并更新环境档案")
+    p_init.add_argument("--no-login", action="store_true", help="缺少认证会话时不弹出登录框")
 
     p_run = sub.add_parser("run", help="启动任务闭环（支持显式指定 --backend local|lrw 及路由/资源选项）")
     add_common_flags(p_run, suppress_defaults=True)
@@ -193,7 +205,7 @@ def main() -> None:
     configure_stdio_utf8()
     # 兼容旧习惯 `python daemon_runner.py tasks/xxx`（未写子命令且首参是目录时自动视为 run）
     argv = sys.argv[1:]
-    known_subcmds = {"workspaces", "run", "resume", "status", "cancel", "watch-array", "probe-env", "debate", "viz", "learn-viz", "-h", "--help"}
+    known_subcmds = {"workspaces", "init", "run", "resume", "status", "cancel", "watch-array", "probe-env", "debate", "viz", "learn-viz", "-h", "--help"}
     if argv and argv[0] not in known_subcmds and not argv[0].startswith("-") and Path(argv[0]).exists():
         argv = ["run", *argv]
 
@@ -205,6 +217,8 @@ def main() -> None:
 
     if args.subcmd == "workspaces":
         cmd_workspaces(args)
+    elif args.subcmd == "init":
+        cmd_init(args)
     elif args.subcmd == "run":
         execute_workflow(Path(args.task_dir), args, is_resume=False)
     elif args.subcmd == "resume":

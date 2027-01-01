@@ -25,6 +25,50 @@ DEFAULT_BIO_TOOLS = [
     "gatk", "macs3", "fastqc", "multiqc",
 ]
 
+# 允许从系统目录 (/usr/bin, /bin) 收录的基础脚本/并发/压缩/编译工具白名单，过滤掉 ModemManager 等数千条无关系统命令
+CORE_SYSTEM_BIN_ALLOWLIST = {
+    t.lower()
+    for t in [
+        *DEFAULT_BIO_TOOLS,
+        "sh", "env", "python", "r", "java", "awk", "gawk", "sed", "grep", "egrep", "fgrep",
+        "sort", "uniq", "cut", "paste", "join", "comm", "tr", "wc", "head", "tail", "find",
+        "xargs", "parallel", "gzip", "gunzip", "zcat", "pigz", "bgzip", "tabix", "bzip2", "xz",
+        "tar", "zip", "unzip", "rsync", "curl", "wget", "git", "sha256sum", "md5sum",
+        "gcc", "g++", "gfortran", "make", "cmake", "pkg-config", "sqlite3", "jq", "bc",
+        "hyphy", "iqtree3", "macse", "trimal", "muscle", "clustalo", "prank", "spaln",
+        "miniprot", "salmon", "kallisto", "subread", "snpeff", "freebayes", "sniffles",
+        "flye", "hifiasm", "verkko", "busco", "repeatmasker", "prefetch", "fasterq-dump",
+    ]
+}
+
+_EXCLUDED_SYSTEM_PREFIXES = ("/usr/sbin/", "/sbin/", "/usr/lpp/", "/etc/")
+_FILTERED_SYSTEM_PREFIXES = ("/usr/bin/", "/bin/")
+
+
+def _is_software_section(sec: str) -> bool:
+    low = sec.lower()
+    return ("软件" in sec) or ("verified tools" in low) or ("tools" in low)
+
+
+def _is_data_section(sec: str) -> bool:
+    low = sec.lower()
+    return ("数据" in sec) or ("目录" in sec) or ("data" in low) or ("paths" in low)
+
+
+def _should_keep_probed_binary(name: str, path: str, extra_tools_lower: set[str] | None = None) -> bool:
+    """过滤 workspace_env 返回的海量系统管理命令，仅保留用户/生信目录工具及核心系统白名单。"""
+    n_low = name.strip().lower()
+    p_norm = path.strip()
+    if not n_low or not p_norm.startswith("/"):
+        return False
+    if extra_tools_lower and n_low in extra_tools_lower:
+        return True
+    if p_norm.startswith(_EXCLUDED_SYSTEM_PREFIXES):
+        return False
+    if p_norm.startswith(_FILTERED_SYSTEM_PREFIXES):
+        return n_low in CORE_SYSTEM_BIN_ALLOWLIST
+    return True
+
 
 def server_doc_needs_bootstrap(doc_path: Path) -> bool:
     """判断环境档案是否尚未生成或仅含未探测的空模板（无真实已验证路径）"""
@@ -99,14 +143,14 @@ def _merge_probed_section_into_doc(
             if not s.startswith("- "):
                 continue
             body = s[2:].strip()
-            if "软件" in sec and ":" in body:
+            if _is_software_section(sec) and ":" in body:
                 k, v = body.split(":", 1)
                 k, v = k.strip(), v.strip()
                 if v.startswith("[PROBED_NOT_FOUND"):
                     existing_absent_bins.add(k)
                 elif "/" in v or "\\" in v:
                     existing_bins[k] = v
-            elif ("数据" in sec or "目录" in sec):
+            elif _is_data_section(sec):
                 if body.startswith("[PROBED_NOT_FOUND]"):
                     existing_absent_paths.add(body.replace("[PROBED_NOT_FOUND]", "").strip())
                 else:
@@ -172,14 +216,14 @@ def summarize_server_doc_for_architect(doc_path: Path) -> str:
             k, v = k.strip().upper(), v.strip()
             if k in keep_keys and v:
                 meta.append(f"{k}={v}")
-        elif "软件" in sec and ":" in body:
+        elif _is_software_section(sec) and ":" in body:
             k, v = body.split(":", 1)
             k, v = k.strip(), v.strip()
             if v.startswith("[PROBED_NOT_FOUND"):
                 absent_tools.append(k)
             elif "/" in v or "\\" in v:
                 found_tools.append(k)
-        elif "数据" in sec or "目录" in sec:
+        elif _is_data_section(sec):
             if body.startswith("[PROBED_NOT_FOUND]"):
                 absent_paths.append(body.replace("[PROBED_NOT_FOUND]", "").strip())
             elif body and not body.startswith("(暂未发现"):
@@ -226,6 +270,67 @@ def build_architect_env_index(servers_dir: Path, preferred_doc: str | None = Non
         blocks.append(f"- 其他可用档案（按需自行读取）: {', '.join(others)} (目录: {servers_dir.resolve()})")
     blocks.append("注：以上仅为精简索引。如需核实具体绝对路径或子目录清单，请按 path 自行读取对应文件；写代码时由工程师直接读完整档案。")
     return "\n".join(blocks)
+
+
+def extract_relevant_server_doc(doc_path: Path, reference_text: str, *, max_tools: int = 80) -> str:
+    """
+    为代码审核员/美工按需裁剪环境档案：保留档案头、参考数据目录、以及本任务 spec/scripts 实际引用或提及的工具条目
+    （外加常用核心工具如 bash/python3/Rscript/pixi），避免将数千行无关系统命令整篇塞进高价审码 Prompt。
+    """
+    if not doc_path.is_file():
+        return f"(环境档案不存在: {doc_path})"
+    raw_lines = doc_path.read_text(encoding="utf-8-sig").splitlines()
+    if len(raw_lines) <= 90:
+        return "\n".join(raw_lines)
+
+    ref_low = (reference_text or "").lower()
+    ref_tokens = set(re.findall(r"[A-Za-z0-9_.+-]{2,}", ref_low))
+    always_keep = {"bash", "python3", "python", "rscript", "r", "pixi", "perl", "pigz", "bgzip", "samtools", "parallel"}
+
+    header_lines: list[str] = []
+    data_lines: list[str] = []
+    matched_tools: list[str] = []
+    total_tools = 0
+    sec = ""
+
+    for raw in raw_lines:
+        s = raw.strip()
+        if s.startswith("## "):
+            sec = s
+            continue
+        if not sec:
+            if s:
+                header_lines.append(raw)
+            continue
+        if _is_data_section(sec):
+            if s and len(data_lines) < 40:
+                data_lines.append(raw)
+            continue
+        if _is_software_section(sec) and s.startswith("- ") and ":" in s[2:]:
+            total_tools += 1
+            k, v = s[2:].split(":", 1)
+            k_low = k.strip().lower()
+            v_str = v.strip()
+            v_low = v_str.lower()
+            hit = (
+                k_low in always_keep
+                or k_low in ref_tokens
+                or (len(v_low) >= 8 and not v_low.startswith("[probed") and v_low in ref_low)
+            )
+            if hit:
+                matched_tools.append(raw)
+
+    out = [*header_lines]
+    if data_lines:
+        out.extend(["", "## 已探测参考数据与目录路径", *data_lines])
+    out.extend(["", f"## 本任务相关已验证软件路径（已从 {total_tools} 条中按需裁剪，完整档案见 {doc_path.resolve()}）"])
+    if matched_tools:
+        out.extend(matched_tools[:max_tools])
+        if len(matched_tools) > max_tools:
+            out.append(f"- ... [其余 {len(matched_tools) - max_tools} 条匹配项略，见完整档案]")
+    else:
+        out.append(f"- (未匹配到显式软件条目，可按路径检索 {doc_path.resolve()})")
+    return "\n".join(out)
 
 
 def auto_probe_local_environment(
@@ -283,15 +388,20 @@ def auto_probe_local_environment(
     print(f"[环境自维护] 已自动探测更新本地环境档案: {doc_path.name} (已核实软件 {len(found_bins)} 项)")
 
 
-def _parse_workspace_env_snapshot(env_snap: dict[str, Any], found_bins: dict[str, str]) -> int:
-    """解析 workspace_env 返回的 programs / runtimes（兼容旧版 tools / binaries 字段）"""
+def _parse_workspace_env_snapshot(
+    env_snap: dict[str, Any],
+    found_bins: dict[str, str],
+    extra_tools: list[str] | None = None,
+) -> int:
+    """解析 workspace_env 返回的 programs / runtimes（过滤海量无关系统管理命令，兼容旧版 tools / binaries 字段）"""
+    extra_low = {t.strip().lower() for t in (extra_tools or []) if t.strip()}
     parsed = 0
     for item in env_snap.get("programs") or []:
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or "").strip()
         path = str(item.get("path") or "").strip()
-        if name and path.startswith("/"):
+        if _should_keep_probed_binary(name, path, extra_low):
             found_bins[name] = path
             parsed += 1
     for item in env_snap.get("runtimes") or []:
@@ -301,11 +411,11 @@ def _parse_workspace_env_snapshot(env_snap: dict[str, Any], found_bins: dict[str
         kind = item.get("kind")
         if path.startswith("/"):
             bin_name = Path(path).name or (kind.lower() if isinstance(kind, str) else "")
-            if bin_name:
+            if _should_keep_probed_binary(bin_name, path, extra_low):
                 found_bins[bin_name] = path
                 parsed += 1
     for k, v in (env_snap.get("tools") or env_snap.get("binaries") or {}).items():
-        if isinstance(v, str) and v.startswith("/"):
+        if isinstance(v, str) and _should_keep_probed_binary(str(k), v, extra_low):
             found_bins[str(k)] = v
             parsed += 1
     return parsed
@@ -410,7 +520,7 @@ done
         try:
             env_snap = bridge.call_tool("workspace_env", {"workspace_id": ws_id})
             if isinstance(env_snap, dict):
-                _parse_workspace_env_snapshot(env_snap, found_bins)
+                _parse_workspace_env_snapshot(env_snap, found_bins, extra_tools=extra_tools)
                 env_probe_ok = True
                 if extra_tools:
                     for t in extra_tools:

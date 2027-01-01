@@ -1,18 +1,21 @@
-# Server Profile: cluster_example (Template - auto-maintained by daemon_runner.py)
+# Server Profile: cluster_example (模板 - 运行时由守护进程自动探测维护，无需手工编辑)
 - BACKEND: lrw
 - LRW_WORKSPACE: <workspace_name>
 - LRW_WORKSPACE_ID: <workspace_uuid>
 - AUTO_PROBED_AT: <iso8601_timestamp>
 - REMOTE_HOST: <login_node_alias>
-- NODE_EXECUTION_MODE: cluster
+- NODE_EXECUTION_MODE: submit_only
 - SCHEDULER: slurm
-- PARTITIONS: cpu64,cpu128
+- PARTITIONS: cpu64(16nodes), cpu128(4nodes)
 - MAX_CPUS_PER_NODE: 64
 - MAX_MEM_GB_PER_NODE: 256
 - REMOTE_WORK_ROOT: /path/to/remote/work/root
 
-## Verified Tools
+## 已探测参考数据与目录路径（由守护进程实地核验自动维护）
+- /path/to/shared/database
+
+## 已验证软件二进制绝对路径（由守护进程自动探测维护，脚本前 25 行直接引用）
 - bash: /bin/bash
+- pixi: /path/to/pixi
 - python3: /path/to/python3
 - Rscript: /path/to/Rscript
-- PIXI_BIN: /path/to/pixi

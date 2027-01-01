@@ -117,12 +117,15 @@ if [ -s "$TASK_ROOT/logs/run.err" ]; then tail -n 120 "$TASK_ROOT/logs/run.err" 
 if [ "$run_rc" -eq 0 ]; then
 {
     echo "=== 1. 目录文件清单与大小 ==="
-    find "$TASK_ROOT" -maxdepth 3 -not -path '*/.*' -not -path "$TASK_ROOT/logs*" -not -path "$TASK_ROOT/smoke_test*" -exec ls -lh {} + 2>/dev/null | head -n 120
+    if [ -d "$TASK_ROOT/results" ]; then
+        find "$TASK_ROOT/results" -maxdepth 4 -type f -not -path '*/.*' -not -path "$TASK_ROOT/smoke_test*" -exec ls -lh {} + 2>/dev/null | head -n 160
+    fi
+    find "$TASK_ROOT" -maxdepth 2 -type f -not -path '*/.*' -not -path "$TASK_ROOT/logs*" -not -path "$TASK_ROOT/scripts*" -not -path "$TASK_ROOT/results*" -not -path "$TASK_ROOT/smoke_test*" -exec ls -lh {} + 2>/dev/null | head -n 40
 
     echo ""
     echo "=== 2. 压缩文件完整性校验 (.gz) ==="
     gz_file_list="$TASK_ROOT/logs/._gz_list.tmp"
-    find "$TASK_ROOT" -maxdepth 3 -type f -name "*.gz" -not -path '*/.*' -not -path "$TASK_ROOT/smoke_test*" 2>/dev/null | sort > "$gz_file_list"
+    find "$TASK_ROOT" -maxdepth 4 -type f -name "*.gz" -not -path '*/.*' -not -path "$TASK_ROOT/smoke_test*" 2>/dev/null | sort > "$gz_file_list"
     if [ ! -s "$gz_file_list" ]; then
         echo "(无 .gz 文件)"
     else
@@ -143,7 +146,7 @@ if [ "$run_rc" -eq 0 ]; then
     echo "=== 3. 结果表行数分布与离群抽样 ==="
     for ext in tsv csv txt bed vcf gff gff3 gtf; do
         flist="$TASK_ROOT/logs/._files_${ext}.tmp"
-        find "$TASK_ROOT" -maxdepth 3 -type f -name "*.$ext" -not -path '*/.*' -not -path "$TASK_ROOT/logs*" -not -path "$TASK_ROOT/scripts*" -not -path "$TASK_ROOT/smoke_test*" 2>/dev/null | sort > "$flist"
+        find "$TASK_ROOT" -maxdepth 4 -type f -name "*.$ext" -not -path '*/.*' -not -path "$TASK_ROOT/logs*" -not -path "$TASK_ROOT/scripts*" -not -path "$TASK_ROOT/smoke_test*" 2>/dev/null | sort > "$flist"
         total=$(wc -l < "$flist" | tr -d ' ')
         if [ "${total:-0}" -eq 0 ]; then
             rm -f "$flist"
@@ -180,6 +183,28 @@ if [ "$run_rc" -eq 0 ]; then
         done
         rm -f "$flist" "$tmp_counts" "${tmp_counts}.sorted"
     done
+
+    echo ""
+    echo "=== 4. 关键非表格交付文件抽检 (.json/.md/.pdf/.png/.svg/.fa/.fasta/.nwk/.rds/.bam) ==="
+    nt_list="$TASK_ROOT/logs/._nontab_files.tmp"
+    find "$TASK_ROOT/results" -maxdepth 4 -type f -not -path '*/.*' -not -path "$TASK_ROOT/smoke_test*" \( -name '*.json' -o -name '*.md' -o -name '*.pdf' -o -name '*.png' -o -name '*.svg' -o -name '*.fa' -o -name '*.fasta' -o -name '*.nwk' -o -name '*.rds' -o -name '*.bam' \) 2>/dev/null | sort | head -n 60 > "$nt_list"
+    if [ ! -s "$nt_list" ]; then
+        echo "(无此类交付文件)"
+    else
+        while IFS= read -r nf; do
+            [ -z "$nf" ] && continue
+            sz=$(wc -c < "$nf" 2>/dev/null | tr -d ' ')
+            echo "[DELIVERABLE] $nf (${sz:-0} bytes)"
+            case "$nf" in
+                *.json|*.md)
+                    if [ "${sz:-0}" -gt 0 ] && [ "${sz:-0}" -le 4096 ]; then
+                        head -n 20 "$nf" | cut -c 1-240
+                    fi
+                    ;;
+            esac
+        done < "$nt_list"
+    fi
+    rm -f "$nt_list"
 } > "$TASK_ROOT/logs/probe_summary.txt" 2>&1
 fi
 
@@ -652,6 +677,30 @@ def fetch_remote_probe(bridge: LrwMcpBridge, receipt: dict[str, Any], probe_out:
                 lines.append("\n=== 阵列清单 (array.0001/manifest.tsv) ===\n" + "\n".join(mf_txt.splitlines()[:120]))
         except Exception as exc:
             lines.append(f"\n(提示: 未读取到 array.0001/manifest.tsv: {exc})")
+    if rel_dir:
+        try:
+            sf = bridge.call_tool(
+                "workspace_search_files",
+                {
+                    "workspace_id": ws_id,
+                    "root": "work",
+                    "relative_path": f"{rel_dir}/results",
+                    "max_results": 120,
+                    "timeout_sec": 60,
+                },
+            )
+            entries = sf.get("files") or sf.get("entries") or sf.get("matches") or []
+            if isinstance(entries, list) and entries:
+                lines.append("\n=== 阵列产出文件清单 (results/) ===")
+                for it in entries[:120]:
+                    if isinstance(it, dict):
+                        p = it.get("relative_path") or it.get("path") or it.get("name") or ""
+                        sz = it.get("size_bytes") if it.get("size_bytes") is not None else it.get("size")
+                        lines.append(f"- {p}" + (f" ({sz} bytes)" if sz is not None else ""))
+                    elif isinstance(it, str):
+                        lines.append(f"- {it}")
+        except Exception:
+            pass
     if snap.get("stderr_tail"):
         lines.append("\n=== STDERR TAIL ===\n" + str(snap["stderr_tail"]))
     if snap.get("stdout_tail"):

@@ -1,11 +1,12 @@
-# Server Profile: local (Template - auto-maintained by daemon_runner.py)
+# Server Profile: local (模板 - 运行时由守护进程自动探测维护，无需手工编辑)
 - BACKEND: local
-- OS: Linux / macOS / Windows
-- PYTHON_BIN: /path/to/python3
-- MAX_CPUS_PER_NODE: 8
-- MAX_MEM_GB_PER_NODE: 32
-- WORK_ROOT: /path/to/local/workspace
+- AUTO_PROBED_AT: <iso8601_timestamp>
+- OS_PLATFORM: Linux / macOS / Windows
+- CPU_LOGICAL_CORES: 8
 
-## Verified Tools
+## 已探测参考数据与目录路径（由守护进程实地核验自动维护）
+- (暂未发现预设数据库子目录，架构师可通过 NEED_ENV_PROBE 指定路径自动探测)
+
+## 已验证软件二进制绝对路径（由守护进程自动探测维护，脚本前 25 行直接引用）
 - bash: /bin/bash
 - python3: /path/to/python3

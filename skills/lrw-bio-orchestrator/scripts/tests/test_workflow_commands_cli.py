@@ -87,7 +87,7 @@ class TestWorkflowAndHelpers(unittest.TestCase):
                 state.save_watch_state(d, w)
 
             with (
-                mock.patch.object(workflow_helpers, "query_local_job_once", side_effect=snaps),
+                mock.patch.object(workflow_helpers, "query_local_job_once", side_effect=[RuntimeError("transient glitch"), *snaps]),
                 mock.patch.object(workflow_helpers, "save_watch_state", side_effect=_record_save),
                 mock.patch.object(workflow_helpers.time, "sleep", return_value=None),
             ):
@@ -558,6 +558,59 @@ class TestCommands(unittest.TestCase):
             self.assertEqual(saved["target"]["batch"]["partition"], "fat")
             self.assertTrue((tdir / "state" / "plugin_feedback.md").is_file())
             mocked_remind.assert_called_once_with(tdir)
+
+    def test_cmd_init_optional_task_dir_and_smoke_retry_budget_separation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prompts_dir, servers_dir = _setup_minimal_prompts_and_servers(root)
+            (root / "PROJECT_MAP.md").write_text("# 项目全局地图\n- Stage 01 done\n", encoding="utf-8")
+
+            # 1. init without task_dir is read-only and does not create any task folder
+            args_ro = daemon_runner.build_arg_parser().parse_args([
+                "--servers-dir", str(servers_dir),
+                "init", "--backend", "local", "--project-dir", str(root),
+            ])
+            commands.cmd_init(args_ro)
+            self.assertFalse((root / "scripts").exists())
+
+            # 2. init with task_dir creates scripts/ & state/
+            t_new = root / "tasks" / "stage02"
+            args_dir = daemon_runner.build_arg_parser().parse_args([
+                "--servers-dir", str(servers_dir),
+                "init", str(t_new), "--backend", "local",
+            ])
+            commands.cmd_init(args_dir)
+            self.assertTrue((t_new / "scripts").is_dir())
+            self.assertTrue((t_new / "state").is_dir())
+
+            # 3. Smoke retries do not burn code_reviewer review rounds
+            (t_new / "01_spec.md").write_text("- BACKEND: local\n## 1. Goal\n", encoding="utf-8")
+            (t_new / "scripts" / "run.py").write_text("print('ok')\n", encoding="utf-8")
+            (t_new / "state" / "smoke_test.md").write_text("STATUS: PASS\n", encoding="utf-8")
+            args_run = daemon_runner.build_arg_parser().parse_args([
+                "--prompts-dir", str(prompts_dir),
+                "--servers-dir", str(servers_dir),
+                "run", str(t_new), "--backend", "local", "--dry-run", "--max-static-reviews", "2",
+            ])
+            smoke_seq = [("fail", "fix typo 1"), ("fail", "fix typo 2"), ("pass", None)]
+            rev_count = 0
+
+            def _fake_agy(**kwargs: object) -> str:
+                nonlocal rev_count
+                if kwargs["role"] == "code_reviewer":
+                    rev_count += 1
+                    out_f = kwargs["expected_output_file"]
+                    assert isinstance(out_f, Path)
+                    out_f.write_text("STATUS: APPROVED\n", encoding="utf-8")
+                    return "STATUS: APPROVED\n"
+                return "ok"
+
+            with (
+                mock.patch.object(workflow, "run_agy_agent", side_effect=_fake_agy),
+                mock.patch.object(workflow, "check_engineer_smoke_test", side_effect=smoke_seq),
+            ):
+                workflow.execute_workflow(t_new, args_run, is_resume=False)
+            self.assertEqual(rev_count, 1)
 
 
 if __name__ == "__main__":

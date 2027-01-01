@@ -134,8 +134,15 @@ class LrwMcpBridge:
                     raise RuntimeError(f"MCP 错误 [{method}]: {json.dumps(msg['error'], ensure_ascii=False)}")
                 return msg.get("result", {})
 
-    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        result = self._rpc("tools/call", {"name": name, "arguments": arguments})
+    def call_tool(self, name: str, arguments: dict[str, Any], *, read_timeout_sec: float | None = None) -> dict[str, Any]:
+        if read_timeout_sec is None:
+            raw_to = arguments.get("timeout_sec")
+            try:
+                base_to = float(raw_to) if raw_to is not None else 120.0
+            except (TypeError, ValueError):
+                base_to = 120.0
+            read_timeout_sec = max(180.0, base_to + 60.0)
+        result = self._rpc("tools/call", {"name": name, "arguments": arguments}, read_timeout_sec=read_timeout_sec)
         content = result.get("content", [])
         text = content[0].get("text", "{}") if content else "{}"
         if result.get("isError"):

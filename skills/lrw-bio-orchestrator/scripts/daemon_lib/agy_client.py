@@ -14,18 +14,23 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from .core import (
+    DEFAULT_AGY_TURN_TIMEOUT_SEC,
+    DEFAULT_SESSION_CACHE_TTL_SEC,
+    DEFAULT_SESSION_MAX_TURNS,
     IS_WINDOWS,
     _normalize_thinking_tier,
     decode_bytes_safe,
     read_text_utf8,
     resolve_agy_model_and_effort,
     split_cli_command,
+    strip_subagent_summary_section,
     strip_yaml_frontmatter,
     utf8_child_env,
     write_text_utf8_lf,
 )
+from .env_probe import extract_relevant_server_doc
 from .state import (
-    get_saved_conversation_id,
+    get_saved_conversation_state,
     list_clean_script_files,
     record_conversation_id,
     save_watch_state,
@@ -45,8 +50,8 @@ def read_first_status_line(md_file: Path) -> str:
     return ""
 
 
-def pack_files_for_single_turn_review(spec_file: Path, scripts_dir: Path) -> str:
-    chunks = [f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig')}"]
+def pack_scripts_only_for_review(scripts_dir: Path) -> str:
+    chunks: list[str] = []
     for f in list_clean_script_files(scripts_dir):
         rel = f.relative_to(scripts_dir).as_posix()
         numbered = "\n".join(
@@ -54,6 +59,12 @@ def pack_files_for_single_turn_review(spec_file: Path, scripts_dir: Path) -> str
         )
         chunks.append(f"=== scripts/{rel} ===\n{numbered}")
     return "\n\n".join(chunks)
+
+
+def pack_files_for_single_turn_review(spec_file: Path, scripts_dir: Path) -> str:
+    spec_chunk = f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig')}"
+    scripts_chunk = pack_scripts_only_for_review(scripts_dir)
+    return f"{spec_chunk}\n\n{scripts_chunk}" if scripts_chunk else spec_chunk
 
 
 def save_review_baseline(
@@ -192,16 +203,18 @@ def build_incremental_review_pack(
     )
 
     prev_rev_block = prev_review_text.strip() or "(无上一轮审核文本)"
-    srv_txt = server_doc.read_text(encoding="utf-8-sig") if server_doc.is_file() else ""
+    spec_text = spec_file.read_text(encoding="utf-8-sig")
+    srv_txt = extract_relevant_server_doc(server_doc, spec_text + "\n" + "\n".join(changed_full_blocks))
     fallback_instruction = (
         f"【增量复审（独立回退会话） | attempt={attempt}, review_round={rev_round} | BACKEND={target_backend}】\n"
-        "以下提供 01_spec.md、上一轮审核意见、最新 smoke_test、本次 unified diff 及改动文件全文（未改动文件已在首轮通过且未变化，如需交叉核对可按路径自读）。\n"
-        "请重点核验上轮问题是否彻底修净、改动是否引入新红线，首行严格输出 `STATUS: APPROVED` 或 `STATUS: REJECTED`。\n\n"
+        "以下已内联 01_spec.md、相关环境路径、上一轮审核意见、最新 smoke_test、本次 unified diff 及改动文件带行号全文"
+        "（严禁对已内联文件重复调用 read_file；未改动文件已在首轮通过且未变化）。\n"
+        "请尽量在 1～2 轮内重点核验上轮问题是否彻底修净、改动是否引入新红线，首行严格输出 `STATUS: APPROVED` 或 `STATUS: REJECTED`。\n\n"
         + "\n".join(summary_lines)
         + f"\n\n=== 上一轮审核意见 (state/review_code.md) ===\n{prev_rev_block}\n\n"
-        + f"=== 环境档案 ({server_doc.name}) ===\n{srv_txt}\n\n"
+        + f"=== 环境档案摘要 ({server_doc.name}) ===\n{srv_txt}\n\n"
         + f"=== 最新工程师 smoke_test 记录 (state/smoke_test.md) ===\n{smoke_context}\n\n"
-        + f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig')}\n\n"
+        + f"=== 01_spec.md ===\n{spec_text}\n\n"
         + change_body
         + ("\n\n" + "\n\n".join(changed_full_blocks) if changed_full_blocks else "")
     )
@@ -241,8 +254,9 @@ def _run_agy_stream_json_live(
     stdin_bytes: bytes,
     cwd: Path,
     role: str,
+    timeout_sec: int = DEFAULT_AGY_TURN_TIMEOUT_SEC,
 ) -> tuple[int, str, str, dict[str, Any] | None]:
-    """实时流式运行 `agy --input-format stream-json --output-format stream-json`，零额外 token/磁盘开销"""
+    """实时流式运行 `agy --input-format stream-json --output-format stream-json`，带超时看门狗、零额外 token/磁盘开销"""
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -254,6 +268,27 @@ def _run_agy_stream_json_live(
     )
     stderr_lines: collections.deque[str] = collections.deque(maxlen=80)
     raw_fallback: collections.deque[str] = collections.deque(maxlen=40)
+    timed_out = threading.Event()
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            time.sleep(2)
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    timer: threading.Timer | None = None
+    if timeout_sec and timeout_sec > 0:
+        timer = threading.Timer(float(timeout_sec), _on_timeout)
+        timer.daemon = True
+        timer.start()
 
     def _drain_stderr() -> None:
         assert proc.stderr is not None
@@ -344,8 +379,13 @@ def _run_agy_stream_json_live(
 
     _close_section()
     rc = proc.wait()
+    if timer is not None:
+        timer.cancel()
     t_in.join(timeout=2)
     t_err.join(timeout=2)
+    if timed_out.is_set():
+        stderr_lines.append(f"AGY CLI turn timed out after {timeout_sec}s (role={role})")
+        rc = rc if rc != 0 else 124
 
     resp_val = final_result.get("response") if final_result is not None else None
     if isinstance(resp_val, str) and resp_val.strip():
@@ -358,6 +398,14 @@ def _run_agy_stream_json_live(
         parsed_text = "\n".join(raw_fallback)
 
     return rc, parsed_text, "\n".join(stderr_lines), final_result
+
+
+HEADLESS_CLI_MCP_GUARD = (
+    "[无头守护模式硬约束] 你当前由 daemon_runner.py 在非交互 CLI 子进程中调用：\n"
+    "- 严禁调用任何 lrworkspace MCP 工具（workspace_*）或读取 mcp/lrworkspace/*.json；"
+    "所有远端上传、计算、smoke_test 与结果探针均由守护脚本负责并已落盘至本地路径。\n"
+    "- 严禁对本提示词中已经完整内联的文件再次调用 read_file 重复读取。\n"
+)
 
 
 def run_agy_agent(
@@ -376,15 +424,16 @@ def run_agy_agent(
     delta_instruction: str | None = None,
 ) -> str:
     """
-    调用本地 AGY CLI（完全不挂载远程 MCP）：
+    调用本地 AGY CLI（自动剥离 subagent 摘要段并注入无头禁调 MCP 约束）：
     - 默认 `agy_mode=stdin` 使用 `--input-format stream-json --output-format stream-json` 经 UTF-8 NDJSON 管道传参；
     - 当传入 `session_key` 与 `watch` 时，记录并复用同一 `conversation_id`（`--conversation <id>`），
-      续聊仅发 `delta_instruction`（不重贴 sys_prompt 与全文）；若旧会话失效/被清理/报错，自动回退新会话并发送完整上下文；
-    - 未传 `session_key`（如 code_reviewer、result_auditor）时保持无历史独立新会话，防锚定与上下文雪球。
+      续聊仅发 `delta_instruction`（不重贴 sys_prompt 与全文）；若旧会话闲置超缓存窗、达最大轮数或报错，自动切换轻量新会话并附 `@[conversation:...]` 按需引用；
+    - 未传 `session_key`（如 result_auditor、architect_diagnose）时保持无历史独立新会话，防锚定与上下文雪球。
     """
-    sys_prompt = strip_yaml_frontmatter(read_text_utf8(system_prompt_file))
+    sys_prompt = strip_subagent_summary_section(strip_yaml_frontmatter(read_text_utf8(system_prompt_file)))
     full_prompt = (
         f"{sys_prompt}\n\n"
+        f"{HEADLESS_CLI_MCP_GUARD}\n"
         f"==================== 任务上下文 ====================\n"
         f"本地任务根目录: {task_dir.resolve()}\n"
         f"{instruction}\n"
@@ -398,11 +447,60 @@ def run_agy_agent(
     thinking_norm = _normalize_thinking_tier(thinking)
     template = os.environ.get("AGY_CMD_TEMPLATE")
 
-    saved_cid = get_saved_conversation_id(watch, session_key, resolved_model) if (not template and delta_instruction) else None
+    saved_cid: str | None = None
+    expired_cid: str | None = None
+    idle_sec: float | None = None
+    rollover_turns = 0
+    if not template and session_key and watch is not None:
+        warm_cid, exp_cid, idle_sec = get_saved_conversation_state(watch, session_key, resolved_model)
+        if delta_instruction and warm_cid:
+            saved_cid = warm_cid
+        elif exp_cid:
+            expired_cid = exp_cid
+            convs = watch.get("conversations")
+            if isinstance(convs, dict) and isinstance(convs.get(session_key), dict):
+                try:
+                    rollover_turns = int(convs[session_key].get("turns") or 0)
+                except Exception:
+                    rollover_turns = 0
+
+    fresh_prompt = full_prompt
+    if expired_cid:
+        by_turns = (
+            DEFAULT_SESSION_MAX_TURNS > 0
+            and rollover_turns >= DEFAULT_SESSION_MAX_TURNS
+            and (idle_sec is None or idle_sec <= DEFAULT_SESSION_CACHE_TTL_SEC)
+        )
+        idle_min = int(round((idle_sec or 0.0) / 60.0))
+        if by_turns:
+            reason_log = f"已连续复用 {rollover_turns} 轮（触及防膨胀上限）"
+            reason_note = f"已连续复用 {rollover_turns} 轮，为防长会话上下文雪球已自动新开轻量会话"
+        else:
+            reason_log = f"已闲置约 {idle_min} 分钟（缓存窗口已过）"
+            reason_note = f"已闲置约 {idle_min} 分钟（Prompt 缓存已过期），已自动新开轻量会话避免全价冷读历史"
+        print(
+            f"[会话轻量切换] role={role} 旧会话 {expired_cid[:8]}... {reason_log}，"
+            "新开轻量会话并附旧会话按需引用。",
+            flush=True,
+        )
+        handoff_note = (
+            f"[旧会话按需引用] 该任务上一轮会话{reason_note}。\n"
+            f"优先直接以当前任务目录磁盘文件（01_spec.md、scripts/*、state/*）为准；"
+            f"仅当必须核对历史决策细节时，再按需查阅旧会话 @[conversation:{expired_cid}]（不要通读整个 transcript.jsonl）。\n\n"
+        )
+        fresh_prompt = (
+            f"{sys_prompt}\n\n"
+            f"{HEADLESS_CLI_MCP_GUARD}\n"
+            f"==================== 任务上下文 ====================\n"
+            f"{handoff_note}"
+            f"本地任务根目录: {task_dir.resolve()}\n"
+            f"{instruction}\n"
+        )
+
     attempt_specs: list[tuple[str | None, str]] = []
     if saved_cid and delta_instruction:
         attempt_specs.append((saved_cid, f"本地任务根目录: {task_dir.resolve()}\n{delta_instruction}\n"))
-    attempt_specs.append((None, full_prompt))
+    attempt_specs.append((None, fresh_prompt))
 
     stdout_clean = ""
     last_err: RuntimeError | None = None
@@ -443,6 +541,10 @@ def run_agy_agent(
                     resolved_model,
                     "--disable-slash-commands",
                 ]
+                if DEFAULT_AGY_TURN_TIMEOUT_SEC > 0:
+                    cmd.extend(["--print-timeout", f"{DEFAULT_AGY_TURN_TIMEOUT_SEC}s"])
+                if os.environ.get("AGY_DISABLE_HEADLESS_SETTINGS", "").strip() != "1":
+                    cmd.extend(["--settings", json.dumps({"statusLine": {"enabled": False}})])
                 if resume_cid:
                     cmd.extend(["--conversation", resume_cid])
                 if resolved_effort:
@@ -458,6 +560,10 @@ def run_agy_agent(
                     resolved_model,
                     "--disable-slash-commands",
                 ]
+                if DEFAULT_AGY_TURN_TIMEOUT_SEC > 0:
+                    cmd.extend(["--print-timeout", f"{DEFAULT_AGY_TURN_TIMEOUT_SEC}s"])
+                if os.environ.get("AGY_DISABLE_HEADLESS_SETTINGS", "").strip() != "1":
+                    cmd.extend(["--settings", json.dumps({"statusLine": {"enabled": False}})])
                 if resume_cid:
                     cmd.extend(["--conversation", resume_cid])
                 if resolved_effort:
@@ -521,13 +627,14 @@ def run_agy_agent(
             new_cid = str((final_result or {}).get("conversation_id") or resume_cid or "").strip() or None
             if session_key and new_cid:
                 record_conversation_id(task_dir, watch, session_key, new_cid, resolved_model)
-            elif session_key and saved_cid and resume_cid is None and watch is not None:
+            elif session_key and (saved_cid or expired_cid) and resume_cid is None and watch is not None:
                 convs = watch.get("conversations")
                 if isinstance(convs, dict) and session_key in convs:
                     convs.pop(session_key, None)
                     save_watch_state(task_dir, watch)
             break
         else:
+            run_timeout = float(DEFAULT_AGY_TURN_TIMEOUT_SEC) if DEFAULT_AGY_TURN_TIMEOUT_SEC > 0 else None
             res = subprocess.run(
                 cmd,
                 input=stdin_bytes,
@@ -535,6 +642,7 @@ def run_agy_agent(
                 env=utf8_child_env(),
                 capture_output=True,
                 text=False,
+                timeout=run_timeout,
             )
             raw_stdout = decode_bytes_safe(res.stdout)
             raw_stderr = decode_bytes_safe(res.stderr)
@@ -570,7 +678,7 @@ def run_agy_agent(
             if stdout_clean:
                 print(f"[{role} 输出]\n{stdout_clean}", flush=True)
             # 说明：纯文本 --print 模式不返回 JSON conversation_id，仅 stream-json 模式支持记录并续聊复用
-            if session_key and saved_cid and resume_cid is None and watch is not None:
+            if session_key and (saved_cid or expired_cid) and resume_cid is None and watch is not None:
                 convs = watch.get("conversations")
                 if isinstance(convs, dict) and session_key in convs:
                     convs.pop(session_key, None)

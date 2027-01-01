@@ -71,16 +71,36 @@ case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
 esac
 
 trap 'rm -f "$TASK_ROOT/smoke_test/._run_smoke_lf.sh"' EXIT
-for _sf in "$TASK_ROOT"/scripts/*.sh; do
+while IFS= read -r _sf; do
     [ -f "$_sf" ] || continue
     bash -n "$_sf" || exit 78
-done
+done < <(find "$TASK_ROOT/scripts" -type f -name '*.sh' 2>/dev/null | sort)
+if command -v python3 >/dev/null 2>&1; then
+    while IFS= read -r _pf; do
+        [ -f "$_pf" ] || continue
+        python3 -m py_compile "$_pf" || exit 78
+    done < <(find "$TASK_ROOT/scripts" -type f -name '*.py' -not -path '*/__pycache__/*' 2>/dev/null | sort)
+fi
 LC_ALL=C awk 'NR==1{sub(/^\357\273\277/,"")} {sub(/\r$/,""); print}' "$TASK_ROOT/smoke_test/run_smoke.sh" > "$TASK_ROOT/smoke_test/._run_smoke_lf.sh"
 bash -n "$TASK_ROOT/smoke_test/._run_smoke_lf.sh" || exit 78
 bash "$TASK_ROOT/smoke_test/._run_smoke_lf.sh"
 rc=$?
 exit "$rc"
 """
+
+
+def format_smoke_script_excerpt(state_dir: Path, max_lines: int = 180) -> str:
+    """若存在极小数据冒烟入口脚本，返回带行号的精简摘录内联给代码审核员，避免审码员额外开工具轮次读盘。"""
+    smoke_dir = state_dir / "smoke_test"
+    for fname in ("run_smoke.sh", "run_smoke.py", "run_smoke.ps1"):
+        cand = smoke_dir / fname
+        if cand.is_file():
+            raw_lines = read_text_utf8(cand, lossy=True).splitlines()
+            shown = raw_lines[:max_lines]
+            numbered = "\n".join(f"{idx:03d}: {ln}" for idx, ln in enumerate(shown, 1))
+            tail_note = f"\n... [其余 {len(raw_lines) - max_lines} 行略，完整文件见 {cand}] ..." if len(raw_lines) > max_lines else ""
+            return f"=== 冒烟入口脚本 (state/smoke_test/{fname}, 共 {len(raw_lines)} 行) ===\n{numbered}{tail_note}"
+    return ""
 
 
 def _upload_smoke_tree(bridge: LrwMcpBridge, ws_id: str, rel_dir: str, smoke_dir: Path, max_file_bytes: int = 5 * 1024 * 1024) -> int:
@@ -168,24 +188,23 @@ def run_remote_smoke_test(
     safe_cmd = f"cd {shlex.quote(abs_remote_task_dir)} && bash {shlex.quote(abs_remote_task_dir + '/smoke_test/._smoke_entry.sh')}"
 
     base_batch = _filter_batch_options(target.get("batch"))
-    raw_mem = str(base_batch.get("mem") or "8G").strip()
-    m_mem = re.fullmatch(r"(\d+)\s*([GMK]?)B?", raw_mem, flags=re.I)
-    if m_mem:
-        num, unit = int(m_mem.group(1)), (m_mem.group(2) or "G").upper()
-        if unit == "G" and num > 16:
-            smoke_mem = "16G"
-        elif unit == "M" and num > 16384:
-            smoke_mem = "16G"
-        else:
-            smoke_mem = f"{num}{unit}"
-    else:
-        smoke_mem = "8G"
-
+    # 全局规则：默认不写 mem/time 限制；仅当用户显式指定时才按需规范化透传
     smoke_batch: dict[str, Any] = {
         "cpu": min(4, max(1, int(base_batch.get("cpu") or 1))),
-        "mem": smoke_mem,
         "jobname": derive_default_jobname(task_dir, scheduler=ws_info.get("scheduler"), prefix="smk_"),
     }
+    if base_batch.get("mem"):
+        raw_mem = str(base_batch["mem"]).strip()
+        m_mem = re.fullmatch(r"(\d+)\s*([GMK]?)B?", raw_mem, flags=re.I)
+        if m_mem:
+            num, unit = int(m_mem.group(1)), (m_mem.group(2) or "G").upper()
+            if unit == "G" and num > 16:
+                num = 16
+            smoke_batch["mem"] = f"{num}{unit}"
+        else:
+            smoke_batch["mem"] = raw_mem
+    if base_batch.get("time"):
+        smoke_batch["time"] = str(base_batch["time"]).strip()
     for k in ("partition", "queue", "pbs_flavor"):
         if base_batch.get(k):
             smoke_batch[k] = base_batch[k]
@@ -193,8 +212,19 @@ def run_remote_smoke_test(
     def _poll_smoke_handle(rec: dict[str, Any], label: str, fallback_where: str = "") -> tuple[int, str, str, str]:
         waited = 0
         unknowns = 0
+        poll_errors = 0
         while True:
-            snap = query_lrw_job_once(bridge, rec, tail_lines=40)
+            try:
+                snap = query_lrw_job_once(bridge, rec, tail_lines=40)
+                poll_errors = 0
+            except Exception as exc:
+                poll_errors += 1
+                if poll_errors >= 3 or waited >= max_wait_sec:
+                    raise
+                print(f"[远端 smoke_test 轮询抖动重试 {poll_errors}/3] {exc}", flush=True)
+                time.sleep(poll_sec)
+                waited += poll_sec
+                continue
             if snap.get("done"):
                 where = fallback_where or str(snap.get("hostname") or label)
                 return (
@@ -246,7 +276,8 @@ def run_remote_smoke_test(
             "workspace_id": ws_id,
             "job_id": str(job_id),
         }
-        print(f"[远端 smoke_test] 已提交轻量队列验证作业 job_id={job_id} (cpu={smoke_batch['cpu']}, mem={smoke_batch['mem']})", flush=True)
+        mem_note = f", mem={smoke_batch['mem']}" if "mem" in smoke_batch else ""
+        print(f"[远端 smoke_test] 已提交轻量队列验证作业 job_id={job_id} (cpu={smoke_batch['cpu']}{mem_note})", flush=True)
         return _poll_smoke_handle(rec, f"作业 {job_id}", fallback_where=f"job_id={job_id}")
 
     print(f"[远端 smoke_test] workspace={ws_name} | rel={rel_dir}/smoke_test | uploaded={uploaded_smoke} files", flush=True)

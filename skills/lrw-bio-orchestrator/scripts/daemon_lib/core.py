@@ -59,6 +59,15 @@ DEFAULT_POLL_LOCAL_SEC = 10
 DEFAULT_POLL_LRW_SEC = 60
 
 
+DEFAULT_SESSION_CACHE_TTL_SEC = int(os.environ.get("AGY_SESSION_CACHE_TTL_SEC", "3300"))  # ~55 分钟，匹配 Prompt 缓存热窗口
+
+
+DEFAULT_SESSION_MAX_TURNS = int(os.environ.get("AGY_SESSION_MAX_TURNS", "6"))  # 单会话连续续聊上限，防止长对话上下文雪球
+
+
+DEFAULT_AGY_TURN_TIMEOUT_SEC = int(os.environ.get("AGY_TURN_TIMEOUT_SEC", "1800"))  # 单次 AGY CLI 轮次超时保护（默认 30 分钟）
+
+
 SCRIPT_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -125,7 +134,7 @@ def write_text_utf8_lf(path: Path, text: str) -> None:
 
 
 def split_cli_command(raw: str) -> list[str]:
-    """跨平台拆分命令字符串：Windows 上禁用 POSIX 反斜杠转义，避免损坏 C:\\<user>\\...\\agy.exe 路径"""
+    """跨平台拆分命令字符串：Windows 上禁用 POSIX 反斜杠转义，避免损坏 C:\\Users\\...\\agy.exe 路径"""
     parts = shlex.split(raw, posix=not IS_WINDOWS)
     if IS_WINDOWS:
         cleaned: list[str] = []
@@ -196,6 +205,17 @@ def _normalize_thinking_tier(thinking: str) -> str:
 
 def _is_helium_model(model: str) -> bool:
     return "helium" in (model or "").lower()
+
+
+def model_family_base(model_id: str) -> str:
+    """提取模型家族前缀（剥离 -low/-medium/-high/-xhigh 等档位后缀），用于同底座跨档位复用会话与缓存。"""
+    low = (model_id or "").strip().lower()
+    if not low:
+        return ""
+    for suf in AGY_TIER_SUFFIXES:
+        if low.endswith(suf) and len(low) > len(suf):
+            return low[: -len(suf)]
+    return low
 
 
 def resolve_agy_model_and_effort(model: str, thinking: str) -> tuple[str, str | None]:
@@ -287,6 +307,23 @@ def strip_yaml_frontmatter(md_text: str) -> str:
         if len(parts) == 3:
             return parts[2].lstrip("\r\n")
     return md_text
+
+
+def strip_subagent_summary_section(md_text: str) -> str:
+    """CLI 无头模式下自动剥离仅对对话内 subagent 有效的“向主界面同步摘要协议”段落，节省每次系统提示词额度。"""
+    lines = md_text.splitlines()
+    out: list[str] = []
+    skipping = False
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("## ") and "向主界面同步摘要协议" in s:
+            skipping = True
+            continue
+        if skipping and s.startswith("## "):
+            skipping = False
+        if not skipping:
+            out.append(ln)
+    return "\n".join(out).rstrip()
 
 
 def discover_lrw_mcp_config(explicit_path: str | None = None) -> tuple[str | None, dict[str, str]]:

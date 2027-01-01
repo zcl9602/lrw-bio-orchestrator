@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import datetime as dt
 import hashlib
 import json
 import os
@@ -12,7 +13,15 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .core import IS_WINDOWS, now_iso, read_text_utf8, write_text_utf8_lf
+from .core import (
+    DEFAULT_SESSION_CACHE_TTL_SEC,
+    DEFAULT_SESSION_MAX_TURNS,
+    IS_WINDOWS,
+    model_family_base,
+    now_iso,
+    read_text_utf8,
+    write_text_utf8_lf,
+)
 
 
 def load_watch_state(task_dir: Path) -> dict[str, Any]:
@@ -64,19 +73,74 @@ def save_watch_state(task_dir: Path, state: dict[str, Any]) -> None:
         )
 
 
-def get_saved_conversation_id(watch: dict[str, Any] | None, session_key: str | None, resolved_model: str) -> str | None:
+def get_saved_conversation_state(
+    watch: dict[str, Any] | None,
+    session_key: str | None,
+    resolved_model: str,
+    *,
+    max_idle_sec: int | None = DEFAULT_SESSION_CACHE_TTL_SEC,
+    max_turns: int | None = DEFAULT_SESSION_MAX_TURNS,
+) -> tuple[str | None, str | None, float | None]:
+    """
+    查询已保存会话状态，返回 `(warm_cid, expired_cid, idle_sec)`：
+    - 按模型家族（`model_family_base`）匹配，允许同底座跨档位（如 `gemini-4-neon-high` ↔ `gemini-4-neon-medium`）复用会话与缓存；
+    - 当 `updated_at` 闲置时间超过 `max_idle_sec`（默认 ~55 分钟缓存热窗口）或连续续聊轮次达到 `max_turns`（默认 6 轮防雪球）时，
+      不返回 `warm_cid`，改返回 `expired_cid` 供调用方新开轻量会话并按需 `@[conversation:...]` 引用，避免冷读或雪球膨胀。
+    """
     if not watch or not session_key:
-        return None
+        return None, None, None
     convs = watch.get("conversations")
     if not isinstance(convs, dict):
-        return None
+        return None, None, None
     entry = convs.get(session_key)
     if not isinstance(entry, dict):
-        return None
+        return None, None, None
     cid = str(entry.get("id") or "").strip()
-    if cid and str(entry.get("model") or "") == resolved_model:
-        return cid
-    return None
+    saved_model = str(entry.get("model") or "").strip()
+    if not cid or not saved_model:
+        return None, None, None
+    if model_family_base(saved_model) != model_family_base(resolved_model):
+        return None, None, None
+
+    idle_sec: float | None = None
+    raw_updated = str(entry.get("updated_at") or "").strip()
+    if raw_updated:
+        try:
+            updated_dt = dt.datetime.fromisoformat(raw_updated)
+            if updated_dt.tzinfo is None:
+                updated_dt = updated_dt.replace(tzinfo=dt.timezone.utc)
+            now_utc = dt.datetime.now(dt.timezone.utc)
+            idle_sec = max(0.0, (now_utc - updated_dt.astimezone(dt.timezone.utc)).total_seconds())
+        except Exception:
+            idle_sec = None
+
+    if max_idle_sec is not None and max_idle_sec > 0 and idle_sec is not None and idle_sec > max_idle_sec:
+        return None, cid, idle_sec
+    try:
+        turns = int(entry.get("turns") or 0)
+    except Exception:
+        turns = 0
+    if max_turns is not None and max_turns > 0 and turns >= max_turns:
+        return None, cid, idle_sec
+    return cid, None, idle_sec
+
+
+def get_saved_conversation_id(
+    watch: dict[str, Any] | None,
+    session_key: str | None,
+    resolved_model: str,
+    *,
+    max_idle_sec: int | None = DEFAULT_SESSION_CACHE_TTL_SEC,
+    max_turns: int | None = DEFAULT_SESSION_MAX_TURNS,
+) -> str | None:
+    warm_cid, _, _ = get_saved_conversation_state(
+        watch,
+        session_key,
+        resolved_model,
+        max_idle_sec=max_idle_sec,
+        max_turns=max_turns,
+    )
+    return warm_cid
 
 
 def record_conversation_id(
@@ -92,9 +156,17 @@ def record_conversation_id(
     if not isinstance(convs, dict):
         convs = {}
         watch["conversations"] = convs
+    prev = convs.get(session_key)
+    prev_turns = 0
+    if isinstance(prev, dict) and str(prev.get("id") or "").strip() == str(conv_id):
+        try:
+            prev_turns = int(prev.get("turns") or 1)
+        except Exception:
+            prev_turns = 1
     convs[session_key] = {
         "id": str(conv_id),
         "model": resolved_model,
+        "turns": prev_turns + 1,
         "updated_at": now_iso(),
     }
     save_watch_state(task_dir, watch)
@@ -160,9 +232,14 @@ def denoise_log_text(raw_text: str, max_lines: int = 90) -> str:
             deduped.append(ln)
 
     if len(deduped) > max_lines:
-        head_part = deduped[:20]
-        tail_part = deduped[-(max_lines - 20):]
-        return "\n".join(head_part + [f"... [中间省略 {len(deduped) - max_lines} 行] ..."] + tail_part)
+        if max_lines <= 2:
+            return "\n".join(deduped[-max(1, max_lines):])
+        head_n = min(20, max(1, max_lines // 3))
+        tail_n = max(1, max_lines - head_n)
+        head_part = deduped[:head_n]
+        tail_part = deduped[-tail_n:]
+        omitted = max(0, len(deduped) - head_n - tail_n)
+        return "\n".join(head_part + [f"... [中间省略 {omitted} 行] ..."] + tail_part)
     return "\n".join(deduped)
 
 
@@ -226,9 +303,56 @@ WS_SUBMIT_BATCH_KEYS = {
 
 
 def _filter_batch_options(batch: dict[str, Any] | None) -> dict[str, Any]:
+    """过滤有效调度参数；默认不附带 mem/time，仅当用户显式指定时原样透传。"""
     if not batch:
         return {}
     return {k: v for k, v in batch.items() if k in WS_SUBMIT_BATCH_KEYS and v not in (None, "")}
+
+
+class TaskProcessLock:
+    """同任务目录单实例 PID 锁（state/daemon.lock），防止误双开并发踩踏 job_watch.json 与远端目录。"""
+
+    def __init__(self, task_dir: Path):
+        self.lock_file = task_dir / "state" / "daemon.lock"
+        self._acquired = False
+
+    def __enter__(self) -> "TaskProcessLock":
+        self.lock_file.parent.mkdir(parents=True, exist_ok=True)
+        my_pid = os.getpid()
+        if self.lock_file.is_file():
+            try:
+                old = json.loads(self.lock_file.read_text(encoding="utf-8-sig"))
+                old_pid = int(old.get("pid") or 0)
+            except Exception:
+                old_pid = 0
+            if old_pid and old_pid != my_pid and is_local_pid_alive(old_pid):
+                raise RuntimeError(
+                    f"检测到另一守护进程 (PID={old_pid}) 正在操作此任务目录，已拒绝双开以防状态踩踏。\n"
+                    f"  - 锁文件: {self.lock_file}\n"
+                    "  - 如需查看进度请运行 `daemon_runner.py status`；确认旧进程已异常僵死可先结束该 PID 后重试。"
+                )
+        payload = {"pid": my_pid, "acquired_at": now_iso()}
+        tmp = self.lock_file.with_name(f"daemon.{my_pid}.lock.tmp")
+        try:
+            write_text_utf8_lf(tmp, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            tmp.replace(self.lock_file)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        self._acquired = True
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if not self._acquired:
+            return
+        try:
+            if self.lock_file.is_file():
+                cur = json.loads(self.lock_file.read_text(encoding="utf-8-sig"))
+                if int(cur.get("pid") or 0) == os.getpid():
+                    self.lock_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+        self._acquired = False
 
 
 def _normalize_commands_relpath(raw: str | None) -> str:

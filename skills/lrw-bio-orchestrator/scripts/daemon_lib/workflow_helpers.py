@@ -81,11 +81,8 @@ def interactive_select_target(args: argparse.Namespace) -> dict[str, Any]:
         overrides["lrw_route"] = route
         if route in ("submit", "array"):
             cpu_in = input("申请每任务 CPU 核数 (留空使用默认 1): ").strip()
-            mem_in = input("申请内存如 16G (留空不额外限制): ").strip()
             if cpu_in.isdigit():
                 overrides["cpu"] = int(cpu_in)
-            if mem_in:
-                overrides["mem"] = mem_in
             if route == "array":
                 maxcpu_in = input("阵列总并发 CPU 上限 maxcpu (留空使用默认): ").strip()
                 maxnum_in = input("阵列最大并发任务数 maxnum (留空使用默认): ").strip()
@@ -152,17 +149,34 @@ def poll_active_job_loop(
     receipt = watch["receipt"]
     backend = receipt["backend"]
     consecutive_unknowns = 0
+    consecutive_errors = 0
+    max_poll_errors = 5
 
     print(
         f"[观察员轮询] backend={backend} | handle={receipt.get('handle_type')} | "
         f"id={receipt.get('job_id') or receipt.get('task_id') or receipt.get('pid')} | interval={poll_sec}s"
     )
     while True:
-        if backend == "local":
-            snap = query_local_job_once(receipt)
-        else:
-            assert bridge is not None
-            snap = query_lrw_job_once(bridge, receipt)
+        try:
+            if backend == "local":
+                snap = query_local_job_once(receipt)
+            else:
+                assert bridge is not None
+                snap = query_lrw_job_once(bridge, receipt)
+            consecutive_errors = 0
+        except Exception as exc:
+            consecutive_errors += 1
+            if consecutive_errors >= max_poll_errors:
+                watch["phase"] = "UNKNOWN_NEEDS_CHECK"
+                watch["last_poll"] = {"checked_at": now_iso(), "status": "poll_error", "error": str(exc)[:400]}
+                save_watch_state(task_dir, watch)
+                raise RuntimeError(
+                    f"连续 {max_poll_errors} 次轮询异常（最后错误: {exc}）；任务仍可能运行中，未做盲目重提。"
+                    f"请用 `python daemon_runner.py status {task_dir}` 核实后再 `resume`。"
+                ) from exc
+            print(f"[轮询抖动重试 {consecutive_errors}/{max_poll_errors}] {exc}（{poll_sec}s 后重试）", flush=True)
+            time.sleep(poll_sec)
+            continue
 
         if not snap.get("done") and not snap.get("unknown") and watch.get("phase") == "UNKNOWN_NEEDS_CHECK":
             watch["phase"] = "RUNNING"
@@ -334,7 +348,8 @@ def harvest_and_audit(
 
         packed_audit_input = (
             retry_note
-            + "请严格对照下方 01_spec.md 的硬性验收边界、实际签发脚本参数/命令摘录与实地采集的 probe_summary.txt 完成核验，"
+            + "请严格对照下方已完整内联的 01_spec.md、实际签发脚本参数/命令摘录、smoke_test 记录与实地采集的 probe_summary.txt 完成核验"
+            "（严禁调用任何 lrworkspace MCP 工具或重复 read_file 已内联文件；尽量在 1～2 轮内直接输出最终裁决），"
             "直接输出完整的 02_audit_result.md 内容（首行必须是 STATUS: PASS / RETRY_CODE / ESCALATE_ARCHITECT；"
             "当且仅当 STATUS: PASS 时，在末尾附 `=== ARCHIVE_NOTES ===`〔含「实际执行 vs 原方案对账」与「核心结果、清理建议与下一步」〕"
             "及紧随其后的 5 行 `=== PROJECT_MAP_ENTRY ===`）。\n\n"

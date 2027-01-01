@@ -67,8 +67,8 @@ SERVER_DOC: <对应 servers/ 下的档案名，不含 .md，如 local 或 resear
 WORK_SUBDIR: <lrw 填远端 work 根下的相对子目录如 tasks/20261229_align；local 填 workspace>
 LRW_ROUTE: <lrw 模式填 auto / ssh / submit / direct / array；local 模式填 direct>
 BATCH_CPU: <需要多核并行/多线程时显式填整数如 16，不得超过 MAX_CPUS_PER_NODE；单核小任务可省略>
-BATCH_MEM: <仅当需向调度队列显式申请内存时填写，如 64G；并发任务须预留总内存防 OOM>
 PROJECT_MAP: <可选：显式指定 1 页项目全局地图 PROJECT_MAP.md 路径；留空则由守护脚本自动定位项目根目录>
+（全局规则：**默认不填写 `BATCH_MEM` 与 `BATCH_TIME`**，保持为空不限制内存与墙钟；仅当用户明确指定要求时，才在头部补充 `BATCH_MEM:` / `BATCH_TIME:`。）
 
 随后直接承接阶段二蓝图，固定写清 5 节（既让人一眼看懂，又能给工程师直接实现）：
 1. **科学目的、需求边界与暂不做什么**：要回答的科学问题、主张层级、主要竞争解释、**暂不做什么**及争议备案（如有）；

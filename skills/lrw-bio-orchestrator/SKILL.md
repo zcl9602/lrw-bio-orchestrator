@@ -22,12 +22,17 @@ description: >-
 - **每个子代理主动发摘要**：凡是作为对话内 subagent 运行且持有 `send_message` 工具的角色，在对外沟通、传递信息或阶段交接时，都要给主对话发 1～3 行简短摘要（正常：`[摘要] <角色> → <下一步>: <关键状态>`；异常/质疑/阻断/失败：`[异常] <角色>: <问题与证据>`）。
 - **主界面只处理异常**：收到正常 `[摘要]` **无需处理**（不调用额外工具、不做二次核验、不复述展开，继续被动等待即可）；**只有返回 `[异常]`**（或 `STATUS: DEBATE`、`NEED_ENV_PROBE`、`RETRY_CODE`、`ESCALATE_*`、非零报错、数据异常）时才介入处理。
 - **禁定时轮询**：严禁循环 `sleep`、反复调用 `status` / `manage_task`，也**不要用 `schedule` 设置 1 小时或其他定时查询**；后台 `daemon_runner.py` 持续零 Token 监控，主界面只被动等待完成回执或子代理 `[摘要]` / `[异常]`。
+- **长间隔 / 缓存过期省额度规则（优先用 `@旧会话` 轻载衔接）**：
+  - Prompt 缓存约 **1 小时**后失效；远程任务长跑期间**切勿唤醒已膨胀（>150k）且冷掉的旧对话去问状态**——查状态优先看后台任务实时输出、`python daemon_runner.py status <任务目录>`、`<任务目录>/README.md` 或 `<项目根目录>/PROJECT_MAP.md`（零 Token）。
+  - 间隔超过约 1 小时后需要推进下一阶段、复盘或继续讨论时，**直接新开一个干净对话**，用 `@[conversation:"旧会话标题或ID"]` 挂载背景，并明确指向 `PROJECT_MAP.md`、上一阶段 `README.md` 或当前 `01_spec.md`（优先读磁盘归档文档，**禁止通读整个 `transcript.jsonl`**），开局只需约 20k 上下文即可无缝衔接，避免冷读整包旧历史。
+  - 守护脚本内部对 `engineer` / `code_reviewer` / `architect` 的 CLI 续聊会话也内置约 **55 分钟**热缓存窗口与单会话 **6 轮**防雪球上限（可通过 `AGY_SESSION_CACHE_TTL_SEC` / `AGY_SESSION_MAX_TURNS` 调整）：窗口内同底座跨档位直接复用热会话；超窗或超轮自动新开轻量会话并附 `@[conversation:<cid>]` 按需引用。
 
 ## 主动启动流程（先创建架构师 Agent）
 
 当用户主动启动 `lrw-bio-orchestrator` 任务时，按以下顺序执行：
 
 1. **第一步立即创建架构师 subagent 并与用户充分讨论**：调用 `define_subagent` 定义 `bio-architect`（`EnableWriteTools: false`, `EnableMCPTools: false`, `EnableSubagentTools: false`，系统提示词取自本插件目录下的 `agents/bio-architect.md`，相对本 `SKILL.md` 为 `../../agents/bio-architect.md`），随即调用 `invoke_subagent`（`Role: "Bio Architect"`；按角色要求使用 `Gemini Neon (High)`，否则 `inherit`），直接把任务目标、已知输入/工作区、对应 `servers/*.md` 路径和精简摘要（仅调度器/核数内存/已核实工具名/未预装项，**不要粘贴全文**），以及项目根目录的 **`PROJECT_MAP.md` 路径（若存在）** 交给它先做前提审视与方案设计。
+   - **可选省轮次捷径（非硬门槛）**：若已明确工作区或任务目录，可先运行 1 条零 Token `python $runner init [任务目录] --backend lrw --workspace <工作区名>` 一次拿齐精简环境索引、`servers/*.md` 路径与 `PROJECT_MAP.md` 摘要（省略 `[任务目录]` 时纯只读不建目录），省去反复调 `workspace_status`/`workspace_cluster_info`/读档案；需要探查真实原始数据文件或上游表头时，照常按需用 `lrworkspace` MCP。
    - **强制两段过审 + 阶段二落盘可读蓝图（工作内容 + 方法细节缺一不可）**：架构师每轮按“目标 → 输入 → 方法细节 → 拆分 → 验收”的顺序聚焦当前阶段相关的所有问题并推进，且必须完整走完两段过审：
      1. **阶段一（`STATUS: DEBATE [阶段一：工作内容与前提确认]`）**：对齐科学目标、前提与盲区、输入/样本/参考版本、暂不做什么及长任务拆份；
      2. **阶段二（`STATUS: DEBATE [阶段二：方法细节确认]`）**：直接输出完整的 Markdown 方法蓝图草稿（覆盖：科学目的与暂不做什么、输入/输出流向表、逐步软件/自写脚本与预期核心命令骨架、关键参数决策表、并行策略与验收/停止条件、待研究者拍板项）。**主对话必须立即把阶段二蓝图草稿写入 `<任务目录>/01_method_draft.md` 并给出可点击链接**，方便用户在编辑器中逐条核对；每轮修订原地更新该文件。
@@ -60,26 +65,30 @@ description: >-
 ```powershell
 $runner = "<plugin_dir>/skills/lrw-bio-orchestrator/scripts/daemon_runner.py"
 
-# 查看本机与已注册 lrworkspace 远程工作区（含当前模型映射）
-python $runner workspaces
+# 查看本机环境、AGY 共享服务状态与已注册 lrworkspace 远程工作区
+python -u $runner workspaces
+
+# 可选：零 Token 起手工具（一次拿齐精简环境索引与 PROJECT_MAP.md；省略任务目录时纯只读）
+python -u $runner init [任务目录] --backend lrw --workspace <工作区名>
 
 # 仅在架构师要求 NEED_ENV_PROBE 时补探环境
-python $runner probe-env --backend lrw --workspace <工作区名> --tools codeml,mcscanx
+python -u $runner probe-env --backend lrw --workspace <工作区名> --tools codeml,mcscanx
 
 # 已有架构师定稿的 01_spec.md 时，跳过重复立项直接跑执行闭环（提交后持续零 Token 后台监控并自动验收归档）
-python $runner run <任务目录> --skip-architect --backend lrw --workspace <工作区名>
-python $runner run <任务目录> --skip-architect -i --with-viz
+python -u $runner run <任务目录> --skip-architect --backend lrw --workspace <工作区名>
+python -u $runner run <任务目录> --skip-architect -i --with-viz
 
 # 若完全交给脚本托管立项与多轮争辩（不先建对话内 subagent）
-python $runner run <任务目录> -i --with-viz
-python $runner debate <任务目录> -m "反驳依据或补充实验背景" --auto-continue  # 强推加 --force-accept-risk
+python -u $runner run <任务目录> -i --with-viz
+python -u $runner debate <任务目录> -m "反驳依据或补充实验背景" --auto-continue  # 强推加 --force-accept-risk
 
 # 查状态、续跑、取消、附着监控已提交的 workspace_submit 作业阵列
-python $runner status <任务目录> --tail 40
-python $runner resume <任务目录> --with-viz
-python $runner cancel <任务目录>
-python $runner watch-array <任务目录> --workspace <工作区名> --job-id <JOB_ID> --run-dir ._lrworkspace_jobs/run.<ID> --post-action resume
-python $runner run <任务目录> --skip-architect --backend lrw --workspace <工作区名> --lrw-route array --cpu 24 --mem 140G --maxcpu 192
+python -u $runner status <任务目录> --tail 40
+python -u $runner resume <任务目录> --with-viz
+python -u $runner cancel <任务目录>
+python -u $runner watch-array <任务目录> --workspace <工作区名> --job-id <JOB_ID> --run-dir ._lrworkspace_jobs/run.<ID> --post-action resume
+python -u $runner run <任务目录> --skip-architect --backend lrw --workspace <工作区名> --lrw-route array --cpu 24 --maxcpu 192
+# 注：全局默认不传 --mem / --time-limit（留空不限制内存与墙钟），仅当用户显式指定时传入
 
 # 单独唤醒 CNS 美工出多方案图 / 更新审美手册（visual-memory/ 由脚本自动读写）
 python $runner viz <任务目录> -f "主图用进化树对齐点阵图，禁用红绿，物种名斜体"

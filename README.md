@@ -6,7 +6,7 @@
 
 一个给 Antigravity 用的生信分析编排插件，自带远程集群工具 [lrworkspace](https://github.com/zcl9602/lrworkspace)（支持本机、远程 SSH 计算节点以及 Slurm / PBS 调度集群）。
 
-做这个插件的初衷很简单：让 AI 帮着写生信代码、上集群跑任务、看结果的时候，**别变成黑盒**——先跟人把方法和参数聊清楚再写脚本，写完先拿小数据在真实环境试跑，换另一个模型审完代码再提交，跑完自动核对“实际执行的命令和原方案一不一样”，顺便帮你把整个项目的进度记在一页纸上。
+做这个插件的初衷很直接：让 AI 帮着写生信代码、上集群跑任务、看结果的时候，**既别变成黑盒，也别白烧额度**——先跟人把方法和参数聊清楚再写脚本，写完先拿小数据在真实环境试跑，换另一个模型审完代码再提交，跑完自动核对“实际执行的命令和原方案一不一样”，顺便帮你把整个项目的进度记在一页纸上。
 
 ## 工作流程
 
@@ -15,21 +15,27 @@
 1. **先讨论再定稿（`bio-architect`）**
    不直接写代码。先核对分析目标、数据前提、哪些暂时不做，再给出一份能在编辑器里直接读的方法蓝图草稿（`01_method_draft.md`），写清输入输出表、每步用什么软件或脚本、关键参数为什么这么定、预期命令长什么样。等你确认后定稿为 `01_spec.md`；多阶段长任务会按阶段拆开，跑完一段验收通过再定下一段。
 2. **写脚本 + 真实环境小数据试跑（`bio-engineer`）**
-   按 `01_spec.md` 写直白平铺的脚本（路径、软件、线程和阈值统一写在文件开头），不支持 `conda activate` 或乱猜路径。提交审码前，先在目标运行环境用极小数据跑通 `smoke_test`，确认路径、表头、ID 匹配和输出格式没问题。
+   按 `01_spec.md` 写直白平铺的脚本（路径、软件、线程和阈值统一写在文件开头），不支持 `conda activate` 或乱猜路径。提交审码前，先在目标运行环境用极小数据跑通 `smoke_test`，确认路径、表头、ID 匹配和输出格式没问题；冒烟自修与正式审码独立计数，不会因为小拼写把审码名额耗光。
 3. **换模型审代码 + 锁哈希（`bio-code-reviewer`）**
-   用不同底座的模型单独读代码，重点查 0/1-based 坐标错位、静默吞错、脚本规范，以及假并发、线程风暴、明显 I/O 浪费这类性能问题。通过后计算 `scripts/` 的 SHA256 上锁，上集群运行前还会再校验一次，确保跑的代码和审过的一致。
+   用不同底座的模型单独读代码，重点查 0/1-based 坐标错位、静默吞错、脚本规范，以及假并发、线程风暴、明显 I/O 浪费这类性能问题。返工轮次自动按 diff 增量复审、跨档位复用热会话；通过后计算 `scripts/` 的 SHA256 上锁，上集群运行前还会再校验一次，确保跑的代码和审过的一致。
 4. **后台守着跑 + 结果验收与对账（`daemon_runner.py` + `bio-result-auditor`）**
-   提交任务后由 Python 守护进程在后台盯状态，**等待运行期间不消耗模型额度**。任务结束后自动抽检产出文件大小、`.gz` 完整性、行数分布和抽样内容，再由结果审核员核验：
+   提交任务后由 Python 守护进程在后台盯状态，**等待运行期间不消耗模型额度**，并自带同目录防双开锁、RPC 超时保护和网络抖动重试。任务结束后自动抽检产出目录、`.gz` 完整性、表格行数分布与关键交付文件，再由结果审核员核验：
    - 发现是代码问题（缺文件、空表、ID 没对上）就自动打回重修；
    - 发现是真实生物学数据异常就停下来报给架构师和你决定，不强行改参数凑结果；
    - 验收通过后生成任务 `README.md`（包含“实际执行 vs 原方案对账”和实际跑过的参数/命令摘录），同时自动更新项目根目录唯一的 1 页 `PROJECT_MAP.md`，方便随时把握整个课题的进展。
 5. **（可选）绘图与审美记录（`bio-visual-designer`）**
    结果通过后可按需生成几套候选图表方案；你的配色、版式或避坑要求会记在本地 `visual-memory/` 里，后续画图直接沿用。
 
+## 省额度与可靠性设计
+
+- **环境档案自动去噪**：探测远端环境时自动过滤无关 Linux 系统管理命令，喂给审码员和美工时只截取与本任务相关的工具路径。
+- **热缓存复用与长间隔防冷读**：CLI 子会话在 ~55 分钟热缓存窗口且未超 6 轮时直接复用热上下文；超过窗口或轮数上限自动新开轻量会话，只带磁盘锚点文件和 `@[conversation:<id>]` 按需引用。主对话等任务超过 ~1 小时后，也建议直接看后台输出/`status`/`PROJECT_MAP.md` 查进度，推进下一阶段时新开对话用 `@旧会话` + 归档文档轻载衔接。
+- **默认不限制内存与墙钟**：提交集群作业默认留空 `mem` 与 `time`（不写 `BATCH_MEM` / `BATCH_TIME`），只有你明确指定 `--mem` / `--time-limit` 或在讨论中要求时才透传。
+
 ## 环境要求
 
 - Python `3.10+`
-- Antigravity 以及可用的 `agy` CLI
+- Antigravity 以及可用的 `agy` CLI（可选运行 `agy server start` 后台常驻以省去每次调用的冷启动等待，不消耗模型额度）
 - （可选）只有在使用 `--from-source` 从源码编译 `lrworkspace` 时才需要 Rust（`cargo`）；默认直接下载 GitHub Releases 预编译包。
 
 ## 安装步骤
@@ -73,14 +79,17 @@ python scripts/install_lrw.py --from-source --init-submodule
 ```bash
 runner="skills/lrw-bio-orchestrator/scripts/daemon_runner.py"
 
-# 查看本机环境与已注册的远程工作区
+# 查看本机环境、AGY 共享服务状态与已注册的远程工作区
 python -u "$runner" workspaces
+
+# 可选起手工具：零 Token 一次拿齐精简环境索引与 PROJECT_MAP.md（省略任务目录时纯只读）
+python -u "$runner" init [task_dir] --backend lrw --workspace <ws_name>
 
 # 已有定稿 01_spec.md 时，直接启动守护闭环（提交后持续监控直至验收归档）
 python -u "$runner" run <task_dir> --skip-architect --backend lrw --workspace <ws_name>
 
-# 提交 Slurm/PBS 并行作业阵列（读取 scripts/commands.txt）
-python -u "$runner" run <task_dir> --skip-architect --backend lrw --workspace <ws_name> --lrw-route array --cpu 24 --mem 140G --maxcpu 192
+# 提交 Slurm/PBS 并行作业阵列（读取 scripts/commands.txt；默认不传 --mem / --time-limit，按需显式指定）
+python -u "$runner" run <task_dir> --skip-architect --backend lrw --workspace <ws_name> --lrw-route array --cpu 24 --maxcpu 192
 
 # 接管监控一个已经提交的作业阵列
 python -u "$runner" watch-array <task_dir> --workspace <ws_name> --job-id <JOB_ID> --run-dir ._lrworkspace_jobs/run.<ID> --post-action resume

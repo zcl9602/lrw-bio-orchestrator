@@ -6,6 +6,7 @@ import json
 import platform
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -26,7 +27,14 @@ from .core import (
     split_cli_command,
     write_text_utf8_lf,
 )
-from .env_probe import build_architect_env_index, harvest_engineer_env_updates, parse_need_env_probe
+from .env_probe import (
+    auto_probe_local_environment,
+    auto_probe_lrw_environment,
+    build_architect_env_index,
+    harvest_engineer_env_updates,
+    parse_need_env_probe,
+    server_doc_needs_bootstrap,
+)
 from .mcp_bridge import LrwMcpBridge
 from .project_map import (
     cleanup_method_draft_file,
@@ -290,6 +298,23 @@ def cmd_workspaces(args: argparse.Namespace) -> None:
     aud_id, _ = resolve_agy_model_and_effort(args.auditor_model, "high")
     viz_id, _ = resolve_agy_model_and_effort(args.viz_model, AGY_EXHIGH_FLAG)
     print(f"  模型映射(默认)    : architect={arch_id}, engineer={eng_id}, reviewer={rev_id}+, auditor={aud_id}, viz={viz_id}")
+    if agy_found:
+        srv_status = "unknown"
+        try:
+            sres = subprocess.run(
+                [agy_found, *split_cli_command(args.agy_bin)[1:], "server", "status"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3,
+            )
+            txt = (sres.stdout or sres.stderr or "").strip().splitlines()
+            srv_status = txt[0].strip() if txt else f"exit={sres.returncode}"
+        except Exception:
+            srv_status = "check skipped"
+        tip = "（可选：运行 `agy server start` 后台常驻以省去每次调用冷启等待，零额度消耗）" if "inactive" in srv_status.lower() else ""
+        print(f"  AGY 共享服务      : {srv_status} {tip}".rstrip())
     print(f"  lrworkspace-mcp   : {mcp_path or '(未检测到，可通过 --mcp-bin 或 LRWORKSPACE_MCP_BIN 指定)'}")
 
     print("\n=== 2. 远程已注册工作区 (backend=lrw) ===")
@@ -308,6 +333,79 @@ def cmd_workspaces(args: argparse.Namespace) -> None:
                 f"    模式: {w.get('node_execution_mode')} | 调度器: {w.get('scheduler')} | "
                 f"已授权: {w.get('authorized')} | 认证就绪: {w.get('authentication_ready')}"
             )
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    """
+    可选、零 Token 的任务起手引导（不强制作为硬卡口）：
+    - 传了 task_dir 时自动建好 scripts/ 与 state/；不传 task_dir 时纯只读输出环境索引与 PROJECT_MAP.md；
+    - 一次输出给 bio-architect 使用的精简环境索引、servers/*.md 路径、PROJECT_MAP.md 摘要与定稿后的 run 命令模板。
+    """
+    servers_dir = resolve_dir_default(args.servers_dir, "servers")
+    servers_dir.mkdir(parents=True, exist_ok=True)
+    task_dir = Path(args.task_dir).expanduser().resolve() if getattr(args, "task_dir", None) else None
+    if task_dir is not None:
+        (task_dir / "scripts").mkdir(parents=True, exist_ok=True)
+        (task_dir / "state").mkdir(parents=True, exist_ok=True)
+
+    raw_backend = str(getattr(args, "backend", "auto") or "auto").lower()
+    ws_target = getattr(args, "workspace", None)
+    if raw_backend == "auto":
+        backend = "lrw" if ws_target else "local"
+    else:
+        backend = raw_backend
+
+    ws_info: dict[str, Any] = {}
+    doc_path: Path | None = None
+    if backend == "local":
+        doc_path = resolve_server_doc_path(servers_dir, getattr(args, "server_doc", None) or "local", "local")
+        if getattr(args, "refresh_env", False) or server_doc_needs_bootstrap(doc_path):
+            auto_probe_local_environment(doc_path)
+    else:
+        mcp_path = discover_lrw_mcp_binary(args.mcp_bin)
+        if not mcp_path:
+            raise RuntimeError("未找到 lrworkspace-mcp，无法初始化远程工作区环境。")
+        with LrwMcpBridge(mcp_path) as bridge:
+            if not ws_target:
+                items = bridge.list_workspaces_detailed()
+                if len(items) == 1:
+                    ws_target = str(items[0].get("name") or items[0].get("workspace_id"))
+                elif not items:
+                    raise RuntimeError("尚未注册任何 lrworkspace 远程工作区。")
+                else:
+                    avail = ", ".join(str(w.get("name") or w.get("workspace_id")) for w in items)
+                    raise RuntimeError(f"检测到多个远程工作区，请通过 --workspace 指定: {avail}")
+            ws_info = bridge.ensure_workspace_ready(str(ws_target), allow_login_popup=not getattr(args, "no_login", False))
+            doc_name = getattr(args, "server_doc", None) or str(ws_info.get("name") or ws_target)
+            doc_path = resolve_server_doc_path(servers_dir, doc_name, "lrw")
+            if getattr(args, "refresh_env", False) or server_doc_needs_bootstrap(doc_path):
+                auto_probe_lrw_environment(bridge, ws_info, doc_path)
+
+    proj_anchor = task_dir if task_dir is not None else Path(getattr(args, "project_dir", None) or ".").expanduser().resolve()
+    if task_dir is not None:
+        pm_path = resolve_project_map_path(task_dir, explicit_path=getattr(args, "project_map", None))
+    else:
+        cand_direct = proj_anchor / "PROJECT_MAP.md"
+        pm_path = cand_direct if cand_direct.is_file() else resolve_project_map_path(proj_anchor, explicit_path=getattr(args, "project_map", None))
+    pm_excerpt = load_project_map_excerpt(pm_path, max_chars=2400)
+
+    pref_doc = doc_path.name if doc_path is not None else None
+    env_index = build_architect_env_index(servers_dir, preferred_doc=pref_doc)
+
+    print("=== LRW Bio Orchestrator 零 Token 起手摘要 ===")
+    print(f"任务目录          : {task_dir if task_dir is not None else '(未指定；仅输出环境与项目摘要，未新建目录)'}")
+    print(f"执行后端          : {backend}" + (f" | workspace={ws_info.get('name') or ws_target}" if backend == "lrw" else ""))
+    if doc_path is not None:
+        print(f"环境档案路径      : {doc_path}")
+    print(f"项目地图路径      : {pm_path} ({'已存在' if pm_path.is_file() else '尚未创建，首阶段立项后自动生成'})")
+    print("\n--- 供 bio-architect 使用的精简环境索引 ---")
+    print(env_index)
+    if pm_excerpt:
+        print(f"\n--- 项目全局地图摘要 ---\n{pm_excerpt}")
+    runner_path = (Path(__file__).resolve().parent.parent / "daemon_runner.py").resolve()
+    t_placeholder = str(task_dir) if task_dir is not None else "<task_dir>"
+    ws_flag = f" --backend lrw --workspace {ws_info.get('name') or ws_target}" if backend == "lrw" else " --backend local"
+    print(f"\n--- 01_spec.md 定稿后启动命令模板 ---\npython -u \"{runner_path}\" run \"{t_placeholder}\" --skip-architect{ws_flag}")
 
 
 def cmd_cancel(args: argparse.Namespace) -> None:
