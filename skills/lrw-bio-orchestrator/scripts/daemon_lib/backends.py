@@ -118,14 +118,51 @@ if [ "$run_rc" -eq 0 ]; then
 {
     echo "=== 1. 目录文件清单与大小 ==="
     if [ -d "$TASK_ROOT/results" ]; then
-        find "$TASK_ROOT/results" -maxdepth 4 -type f -not -path '*/.*' -not -path "$TASK_ROOT/smoke_test*" -exec ls -lh {} + 2>/dev/null | head -n 160
+        echo "[顶层正式交付文件 results/ (maxdepth 1)]"
+        top_list="$TASK_ROOT/logs/._top_results.tmp"
+        find "$TASK_ROOT/results" -maxdepth 1 -type f -not -path '*/.*' -not -path "$TASK_ROOT/smoke_test*" 2>/dev/null | sort | head -n 200 > "$top_list"
+        if [ ! -s "$top_list" ]; then
+            echo "(无顶层文件)"
+        else
+            while IFS= read -r tf; do
+                [ -z "$tf" ] && continue
+                ls -lh "$tf" 2>/dev/null
+            done < "$top_list"
+        fi
+        rm -f "$top_list"
+
+        echo "[非临时子目录交付文件 (maxdepth 2..4)]"
+        sub_list="$TASK_ROOT/logs/._sub_results.tmp"
+        find "$TASK_ROOT/results" -mindepth 2 -maxdepth 4 -type f -not -path '*/.*' -not -path '*/tmp' -not -path '*/tmp/*' -not -path '*/temp' -not -path '*/temp/*' -not -path '*/checkpoints' -not -path '*/checkpoints/*' -not -path '*/cache' -not -path '*/cache/*' -not -path "$TASK_ROOT/smoke_test*" 2>/dev/null | sort | head -n 120 > "$sub_list"
+        if [ ! -s "$sub_list" ]; then
+            echo "(无非临时子目录文件)"
+        else
+            while IFS= read -r sf; do
+                [ -z "$sf" ] && continue
+                ls -lh "$sf" 2>/dev/null
+            done < "$sub_list"
+        fi
+        rm -f "$sub_list"
+
+        tmp_dirs="$TASK_ROOT/logs/._tmp_dirs.tmp"
+        find "$TASK_ROOT/results" -maxdepth 2 -type d -not -path "$TASK_ROOT/smoke_test*" \( -name tmp -o -name temp -o -name checkpoints -o -name cache \) 2>/dev/null | sort > "$tmp_dirs"
+        if [ -s "$tmp_dirs" ]; then
+            echo "[临时/中间目录磁盘占用汇总 (不逐文件展开)]"
+            while IFS= read -r td; do
+                [ -z "$td" ] && continue
+                du_sz=$(du -sh "$td" 2>/dev/null | cut -f1)
+                fcnt=$(find "$td" -type f 2>/dev/null | wc -l | tr -d ' ')
+                echo "  ${du_sz:-?} | files=${fcnt:-0} | $td"
+            done < "$tmp_dirs"
+        fi
+        rm -f "$tmp_dirs"
     fi
-    find "$TASK_ROOT" -maxdepth 2 -type f -not -path '*/.*' -not -path "$TASK_ROOT/logs*" -not -path "$TASK_ROOT/scripts*" -not -path "$TASK_ROOT/results*" -not -path "$TASK_ROOT/smoke_test*" -exec ls -lh {} + 2>/dev/null | head -n 40
+    find "$TASK_ROOT" -maxdepth 2 -type f -not -path '*/.*' -not -path '*/tmp' -not -path '*/tmp/*' -not -path '*/temp' -not -path '*/temp/*' -not -path '*/checkpoints' -not -path '*/checkpoints/*' -not -path '*/cache' -not -path '*/cache/*' -not -path "$TASK_ROOT/logs*" -not -path "$TASK_ROOT/scripts*" -not -path "$TASK_ROOT/results*" -not -path "$TASK_ROOT/smoke_test*" -exec ls -lh {} + 2>/dev/null | head -n 40
 
     echo ""
     echo "=== 2. 压缩文件完整性校验 (.gz) ==="
     gz_file_list="$TASK_ROOT/logs/._gz_list.tmp"
-    find "$TASK_ROOT" -maxdepth 4 -type f -name "*.gz" -not -path '*/.*' -not -path "$TASK_ROOT/smoke_test*" 2>/dev/null | sort > "$gz_file_list"
+    find "$TASK_ROOT" -maxdepth 4 -type f -name "*.gz" -not -path '*/.*' -not -path '*/tmp' -not -path '*/tmp/*' -not -path '*/temp' -not -path '*/temp/*' -not -path '*/checkpoints' -not -path '*/checkpoints/*' -not -path '*/cache' -not -path '*/cache/*' -not -path "$TASK_ROOT/smoke_test*" 2>/dev/null | sort > "$gz_file_list"
     if [ ! -s "$gz_file_list" ]; then
         echo "(无 .gz 文件)"
     else
@@ -143,10 +180,36 @@ if [ "$run_rc" -eq 0 ]; then
     rm -f "$gz_file_list"
 
     echo ""
-    echo "=== 3. 结果表行数分布与离群抽样 ==="
+    echo "=== 3. 结果表行数分布与抽样 ==="
+    previewed_tables="|"
+    if [ -d "$TASK_ROOT/results" ]; then
+        top_tab_list="$TASK_ROOT/logs/._top_tables.tmp"
+        find "$TASK_ROOT/results" -maxdepth 1 -type f -not -path '*/.*' -not -path "$TASK_ROOT/smoke_test*" \( -name '*.tsv' -o -name '*.csv' -o -name '*.txt' -o -name '*.bed' -o -name '*.vcf' -o -name '*.gff' -o -name '*.gff3' -o -name '*.gtf' \) 2>/dev/null | sort | head -n 25 > "$top_tab_list"
+        if [ -s "$top_tab_list" ]; then
+            echo "[顶层正式表格逐表预览 results/* (maxdepth 1, 最多 25 张)]"
+            while IFS= read -r tf; do
+                [ -z "$tf" ] && continue
+                previewed_tables="${previewed_tables}${tf}|"
+                tsz=$(wc -c < "$tf" 2>/dev/null | tr -d ' ')
+                tlc=$(wc -l < "$tf" 2>/dev/null | tr -d ' ')
+                echo "--- TOP-LEVEL TABLE: $tf (lines=${tlc:-0}, bytes=${tsz:-0}) ---"
+                if [ "${tlc:-0}" -le 40 ] && [ "${tsz:-0}" -le 12288 ]; then
+                    echo "[FULL TABLE]:"
+                    cut -c 1-240 "$tf"
+                else
+                    echo "[HEAD 8]:"
+                    head -n 8 "$tf" | cut -c 1-240
+                    echo "[TAIL 2]:"
+                    tail -n 2 "$tf" | cut -c 1-240
+                fi
+            done < "$top_tab_list"
+        fi
+        rm -f "$top_tab_list"
+    fi
+
     for ext in tsv csv txt bed vcf gff gff3 gtf; do
         flist="$TASK_ROOT/logs/._files_${ext}.tmp"
-        find "$TASK_ROOT" -maxdepth 4 -type f -name "*.$ext" -not -path '*/.*' -not -path "$TASK_ROOT/logs*" -not -path "$TASK_ROOT/scripts*" -not -path "$TASK_ROOT/smoke_test*" 2>/dev/null | sort > "$flist"
+        find "$TASK_ROOT" -maxdepth 4 -type f -name "*.$ext" -not -path '*/.*' -not -path '*/tmp' -not -path '*/tmp/*' -not -path '*/temp' -not -path '*/temp/*' -not -path '*/checkpoints' -not -path '*/checkpoints/*' -not -path '*/cache' -not -path '*/cache/*' -not -path "$TASK_ROOT/logs*" -not -path "$TASK_ROOT/scripts*" -not -path "$TASK_ROOT/smoke_test*" 2>/dev/null | sort > "$flist"
         total=$(wc -l < "$flist" | tr -d ' ')
         if [ "${total:-0}" -eq 0 ]; then
             rm -f "$flist"
@@ -175,6 +238,12 @@ if [ "$run_rc" -eq 0 ]; then
                 *"|$pf|"*) continue ;;
             esac
             seen_samples="${seen_samples}${pf}|"
+            case "$previewed_tables" in
+                *"|$pf|"*)
+                    echo "--- SAMPLE FILE: $pf (lines=$plc) [已在顶层预览，略去重复内容] ---"
+                    continue
+                    ;;
+            esac
             echo "--- SAMPLE FILE: $pf (lines=$plc) ---"
             echo "[HEAD 3]:"
             head -n 3 "$pf" | cut -c 1-240
@@ -187,18 +256,29 @@ if [ "$run_rc" -eq 0 ]; then
     echo ""
     echo "=== 4. 关键非表格交付文件抽检 (.json/.md/.pdf/.png/.svg/.fa/.fasta/.nwk/.rds/.bam) ==="
     nt_list="$TASK_ROOT/logs/._nontab_files.tmp"
-    find "$TASK_ROOT/results" -maxdepth 4 -type f -not -path '*/.*' -not -path "$TASK_ROOT/smoke_test*" \( -name '*.json' -o -name '*.md' -o -name '*.pdf' -o -name '*.png' -o -name '*.svg' -o -name '*.fa' -o -name '*.fasta' -o -name '*.nwk' -o -name '*.rds' -o -name '*.bam' \) 2>/dev/null | sort | head -n 60 > "$nt_list"
+    {
+        if [ -d "$TASK_ROOT/results" ]; then
+            find "$TASK_ROOT/results" -maxdepth 1 -type f -not -path '*/.*' -not -path "$TASK_ROOT/smoke_test*" \( -name '*.json' -o -name '*.md' -o -name '*.pdf' -o -name '*.png' -o -name '*.svg' -o -name '*.fa' -o -name '*.fasta' -o -name '*.nwk' -o -name '*.rds' -o -name '*.bam' \) 2>/dev/null | sort
+            find "$TASK_ROOT/results" -mindepth 2 -maxdepth 4 -type f -not -path '*/.*' -not -path '*/tmp' -not -path '*/tmp/*' -not -path '*/temp' -not -path '*/temp/*' -not -path '*/checkpoints' -not -path '*/checkpoints/*' -not -path '*/cache' -not -path '*/cache/*' -not -path "$TASK_ROOT/smoke_test*" \( -name '*.json' -o -name '*.md' -o -name '*.pdf' -o -name '*.png' -o -name '*.svg' -o -name '*.fa' -o -name '*.fasta' -o -name '*.nwk' -o -name '*.rds' -o -name '*.bam' \) 2>/dev/null | sort
+        fi
+    } | head -n 60 > "$nt_list"
     if [ ! -s "$nt_list" ]; then
         echo "(无此类交付文件)"
     else
+        nt_preview_cnt=0
         while IFS= read -r nf; do
             [ -z "$nf" ] && continue
             sz=$(wc -c < "$nf" 2>/dev/null | tr -d ' ')
             echo "[DELIVERABLE] $nf (${sz:-0} bytes)"
             case "$nf" in
                 *.json|*.md)
-                    if [ "${sz:-0}" -gt 0 ] && [ "${sz:-0}" -le 4096 ]; then
-                        head -n 20 "$nf" | cut -c 1-240
+                    if [ "${sz:-0}" -gt 0 ] && [ "$nt_preview_cnt" -lt 12 ]; then
+                        nt_preview_cnt=$((nt_preview_cnt + 1))
+                        nlc=$(wc -l < "$nf" 2>/dev/null | tr -d ' ')
+                        head -n 50 "$nf" | cut -c 1-240
+                        if [ "${nlc:-0}" -gt 50 ]; then
+                            echo "... [truncated: total ${nlc} lines, ${sz} bytes]"
+                        fi
                     fi
                     ;;
             esac

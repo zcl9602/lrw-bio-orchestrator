@@ -516,5 +516,87 @@ class TestBackendsAndSmokeRemote(unittest.TestCase):
             self.assertNotIn("time", captured_batches[1])
 
 
+class TestProbeAndEnvHarvestImprovements(unittest.TestCase):
+    def test_local_probe_prioritizes_top_level_excludes_tmp_and_previews_large_md(self) -> None:
+        from daemon_lib import workflow_helpers
+
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td)
+            res_dir = work_dir / "results"
+            tmp_dir = res_dir / "tmp" / "errkmer"
+            tmp_dir.mkdir(parents=True)
+            for i in range(50):
+                (tmp_dir / f"chunk_{i:03d}.done").write_text("ok\n", encoding="utf-8")
+            (tmp_dir / "huge_tmp.tsv").write_text("col\n" + "x\n" * 200, encoding="utf-8")
+
+            # Small top-level table (<=40 lines) -> full preview
+            (res_dir / "07_summary.tsv").write_text("gene\tval\nG1\t10\nG2\t20\n", encoding="utf-8")
+            # Larger top-level table (>40 lines) -> HEAD 8 + TAIL 2
+            big_rows = ["id\tscore"] + [f"row_{i}\t{i}" for i in range(1, 61)]
+            (res_dir / "08_scores.tsv").write_text("\n".join(big_rows) + "\n", encoding="utf-8")
+            # Large markdown report (>4KB and >50 lines) -> first 50 lines + truncation marker
+            md_lines = [f"# Diagnostic Report Line {i} " + ("x" * 90) for i in range(1, 71)]
+            (res_dir / "stage1B_diagnostic_report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+            probe_out = work_dir / "probe_summary.txt"
+            workflow_helpers.collect_local_probe(work_dir, probe_out)
+            txt = probe_out.read_text(encoding="utf-8")
+
+            self.assertIn("[顶层正式交付文件 results/ (maxdepth 1)]", txt)
+            self.assertIn("results/07_summary.tsv", txt)
+            self.assertIn("results/08_scores.tsv", txt)
+            self.assertIn("results/stage1B_diagnostic_report.md", txt)
+            self.assertIn("[临时/中间目录磁盘占用汇总 (不逐文件展开)]", txt)
+            self.assertIn("files=51 | results/tmp", txt)
+            self.assertNotIn("chunk_000.done", txt)
+            self.assertNotIn("huge_tmp.tsv", txt)
+            self.assertIn("[FULL TABLE]:", txt)
+            self.assertIn("G2\t20", txt)
+            self.assertIn("[HEAD 8]:", txt)
+            self.assertIn("row_60\t60", txt)
+            self.assertIn("# Diagnostic Report Line 1 ", txt)
+            self.assertIn("# Diagnostic Report Line 50 ", txt)
+            self.assertIn("... [truncated: total 70 lines,", txt)
+
+    def test_remote_probe_wrapper_excludes_tmp_and_previews_top_level_and_md(self) -> None:
+        from daemon_lib import backends
+
+        wrapper = backends.build_remote_daemon_entry_sh({}, "#!/usr/bin/env bash\necho ok\n")
+        self.assertIn("[顶层正式交付文件 results/ (maxdepth 1)]", wrapper)
+        self.assertIn("[临时/中间目录磁盘占用汇总 (不逐文件展开)]", wrapper)
+        self.assertIn("du -sh", wrapper)
+        self.assertIn("[顶层正式表格逐表预览 results/* (maxdepth 1, 最多 25 张)]", wrapper)
+        self.assertIn("TOP-LEVEL TABLE:", wrapper)
+        self.assertIn("head -n 50", wrapper)
+        self.assertNotIn("-le 4096", wrapper)
+
+    def test_harvest_engineer_env_updates_writes_project_pixi_bins(self) -> None:
+        from daemon_lib import env_probe
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "run.sh").write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'SAMTOOLS_BIN="/share/project/software/genome_assembly/.pixi/envs/core/bin/samtools"\n'
+                'MINIMAP2_EXEC="/share/project/software/genome_assembly/.pixi/envs/qc/bin/minimap2"\n',
+                encoding="utf-8",
+            )
+            server_doc = root / "hpc_cluster.md"
+            server_doc.write_text(
+                "# Server Profile: hpc_cluster\n- BACKEND: lrw\n- AUTO_PROBED_AT: 2026-12-30T00:00:00Z\n\n"
+                "## 已验证软件二进制绝对路径\n- bash: /bin/bash\n",
+                encoding="utf-8",
+            )
+            env_probe.harvest_engineer_env_updates(
+                scripts_dir, server_doc, {"backend": "lrw"}, bridge=None, ws_info=None
+            )
+            updated = server_doc.read_text(encoding="utf-8")
+            self.assertIn("samtools: /share/project/software/genome_assembly/.pixi/envs/core/bin/samtools", updated)
+            self.assertIn("minimap2: /share/project/software/genome_assembly/.pixi/envs/qc/bin/minimap2", updated)
+
+
 if __name__ == "__main__":
     unittest.main()

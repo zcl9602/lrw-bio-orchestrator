@@ -683,6 +683,13 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                     if smoke_file.is_file():
                         record_plugin_feedback_if_flagged(task_dir, "engineer", read_text_utf8(smoke_file, lossy=True))
 
+                    # 实际运行环境 smoke_test 通过后，提前把脚本顶部实测可用的 _BIN/_EXEC 路径沉淀进 servers/*.md，避免审码红线 1 误报
+                    if smoke_state == "pass":
+                        try:
+                            harvest_engineer_env_updates(scripts_dir, server_doc, target, bridge, ws_info)
+                        except Exception as exc:
+                            print(f"[环境自维护告警] smoke_test 后回写环境档案失败（已忽略，不影响审码）: {exc}", flush=True)
+
                     # 首轮全量独立审码 + 返工增量复审（仅传相关环境子集与带行号源码，严禁审码员重复 read_file）
                     rev_round += 1
                     watch["phase"] = "CODE_REVIEWING"

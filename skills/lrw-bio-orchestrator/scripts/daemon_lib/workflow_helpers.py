@@ -216,19 +216,86 @@ def poll_active_job_loop(
 VALID_AUDIT_VERDICTS = ("STATUS: PASS", "STATUS: RETRY_CODE", "STATUS: ESCALATE_ARCHITECT")
 
 
+_PROBE_TEMP_DIR_NAMES = {"tmp", "temp", "checkpoints", "cache", "smoke_test"}
+
+
+def _is_temp_rel_path(rel: Path) -> bool:
+    return any(part.lower() in _PROBE_TEMP_DIR_NAMES for part in rel.parts[:-1])
+
+
+def _format_human_bytes(n: int) -> str:
+    val = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{int(val)}{unit}" if unit == "B" else f"{val:.1f}{unit}"
+        val /= 1024.0
+    return f"{n}B"
+
+
 def collect_local_probe(work_dir: Path, probe_out: Path) -> None:
-    """纯 Python 本地结果体检探针（跨 Windows / Linux / macOS，不依赖 GNU find/wc/gzip 命令）"""
+    """纯 Python 本地结果体检探针（跨 Windows / Linux / macOS，顶层交付优先全量列出，临时目录仅做汇总）"""
     lines: list[str] = ["=== 1. 目录文件清单与大小 ==="]
     all_files: list[Path] = []
+    res_dir = work_dir / "results"
+    has_results = res_dir.is_dir()
+
     if work_dir.is_dir():
         for p in sorted(work_dir.rglob("*")):
             rel = p.relative_to(work_dir)
             if len(rel.parts) > 4 or any(part.startswith(".") for part in rel.parts):
                 continue
-            if p.is_file():
+            if p.is_file() and not _is_temp_rel_path(rel):
                 all_files.append(p)
-                sz = p.stat().st_size
-                lines.append(f"{sz:>12} bytes | {rel.as_posix()}")
+
+    if has_results:
+        top_res_files = [p for p in all_files if p.parent == res_dir][:200]
+        sub_res_files = [p for p in all_files if res_dir in p.parents and p.parent != res_dir][:120]
+        other_root_files = [
+            p for p in all_files
+            if res_dir not in p.parents and p.parent != res_dir
+            and len(p.relative_to(work_dir).parts) <= 2
+            and p.relative_to(work_dir).parts[0] not in ("logs", "scripts")
+        ][:40]
+
+        lines.append("[顶层正式交付文件 results/ (maxdepth 1)]")
+        if not top_res_files:
+            lines.append("(无顶层文件)")
+        else:
+            for p in top_res_files:
+                lines.append(f"{p.stat().st_size:>12} bytes | {p.relative_to(work_dir).as_posix()}")
+
+        lines.append("[非临时子目录交付文件 (maxdepth 2..4)]")
+        if not sub_res_files:
+            lines.append("(无非临时子目录文件)")
+        else:
+            for p in sub_res_files:
+                lines.append(f"{p.stat().st_size:>12} bytes | {p.relative_to(work_dir).as_posix()}")
+
+        temp_dirs: list[Path] = []
+        for d in sorted(res_dir.rglob("*")):
+            if not d.is_dir():
+                continue
+            rel_d = d.relative_to(res_dir)
+            if len(rel_d.parts) <= 2 and d.name.lower() in _PROBE_TEMP_DIR_NAMES:
+                temp_dirs.append(d)
+        if temp_dirs:
+            lines.append("[临时/中间目录磁盘占用汇总 (不逐文件展开)]")
+            for td in temp_dirs:
+                fcnt = 0
+                tot_bytes = 0
+                for fp in td.rglob("*"):
+                    if fp.is_file():
+                        fcnt += 1
+                        tot_bytes += fp.stat().st_size
+                lines.append(
+                    f"  {_format_human_bytes(tot_bytes)} | files={fcnt} | {td.relative_to(work_dir).as_posix()}"
+                )
+
+        for p in other_root_files:
+            lines.append(f"{p.stat().st_size:>12} bytes | {p.relative_to(work_dir).as_posix()}")
+    else:
+        for p in all_files[:200]:
+            lines.append(f"{p.stat().st_size:>12} bytes | {p.relative_to(work_dir).as_posix()}")
 
     lines.append("\n=== 2. 压缩文件完整性校验 (.gz) ===")
     gz_files = [p for p in all_files if p.suffix == ".gz"]
@@ -249,9 +316,35 @@ def collect_local_probe(work_dir: Path, probe_out: Path) -> None:
 
     lines.append("\n=== 3. 结果表行数分布与抽样 (.tsv/.csv/.txt/.bed/.vcf/.gff/.gtf) ===")
     tabular_exts = {".tsv", ".csv", ".txt", ".bed", ".vcf", ".gff", ".gff3", ".gtf"}
+    previewed_tables: set[Path] = set()
+    top_dir_for_tables = res_dir if has_results else work_dir
+    top_tables = [
+        p for p in all_files
+        if p.parent == top_dir_for_tables and p.suffix.lower() in tabular_exts
+    ][:25]
+    if top_tables:
+        lines.append("[顶层正式表格逐表预览 (maxdepth 1, 最多 25 张)]")
+        for tf in top_tables:
+            previewed_tables.add(tf)
+            rel = tf.relative_to(work_dir).as_posix()
+            sz = tf.stat().st_size
+            raw_lines = read_text_utf8(tf, lossy=True).splitlines()
+            cnt = len(raw_lines)
+            lines.append(f"--- TOP-LEVEL TABLE: {rel} (lines={cnt}, bytes={sz}) ---")
+            if cnt <= 40 and sz <= 12288:
+                lines.append("[FULL TABLE]:")
+                lines.extend(ln[:240] for ln in raw_lines)
+            else:
+                lines.append("[HEAD 8]:")
+                lines.extend(ln[:240] for ln in raw_lines[:8])
+                if cnt > 8:
+                    lines.append("[TAIL 2]:")
+                    lines.extend(ln[:240] for ln in raw_lines[-2:])
+
     by_ext: dict[str, list[tuple[int, Path]]] = collections.defaultdict(list)
     for f in all_files:
-        if f.suffix.lower() in tabular_exts and "logs" not in f.relative_to(work_dir).parts:
+        rel_parts = f.relative_to(work_dir).parts
+        if f.suffix.lower() in tabular_exts and "logs" not in rel_parts and "scripts" not in rel_parts:
             with f.open("rb") as fh:
                 lcount = sum(buf.count(b"\n") for buf in iter(lambda: fh.read(1024 * 1024), b""))
             by_ext[f.suffix.lower()].append((lcount, f))
@@ -268,6 +361,9 @@ def collect_local_probe(work_dir: Path, probe_out: Path) -> None:
         for idx in sample_indices:
             cnt, fp = items[idx]
             rel = fp.relative_to(work_dir).as_posix()
+            if fp in previewed_tables:
+                lines.append(f"--- SAMPLE FILE: {rel} (lines={cnt}, bytes={fp.stat().st_size}) [已在顶层预览，略去重复内容] ---")
+                continue
             raw_lines = read_text_utf8(fp, lossy=True).splitlines()
             head3 = [ln[:240] for ln in raw_lines[:3]]
             tail2 = [ln[:240] for ln in raw_lines[-2:]] if len(raw_lines) > 3 else []
@@ -278,24 +374,32 @@ def collect_local_probe(work_dir: Path, probe_out: Path) -> None:
 
     lines.append("\n=== 4. 关键非表格交付文件抽检 (.json/.md/.pdf/.png/.svg/.fa/.fasta/.nwk/.rds/.bam) ===")
     nontab_exts = {".json", ".md", ".pdf", ".png", ".svg", ".fa", ".fasta", ".nwk", ".rds", ".bam"}
-    res_dir = work_dir / "results"
-    nt_files = [
+    nt_candidates = [
         p for p in all_files
         if p.suffix.lower() in nontab_exts
-        and (not res_dir.is_dir() or res_dir in p.parents)
+        and (not has_results or res_dir in p.parents)
         and "logs" not in p.relative_to(work_dir).parts
-    ][:60]
+        and "scripts" not in p.relative_to(work_dir).parts
+    ]
+    top_nt = [p for p in nt_candidates if p.parent == (res_dir if has_results else work_dir)]
+    sub_nt = [p for p in nt_candidates if p.parent != (res_dir if has_results else work_dir)]
+    nt_files = [*top_nt, *sub_nt][:60]
     if not nt_files:
         lines.append("(无此类交付文件)")
     else:
+        nt_preview_cnt = 0
         for nf in nt_files:
             rel = nf.relative_to(work_dir).as_posix()
             sz = nf.stat().st_size
             lines.append(f"[DELIVERABLE] {rel} ({sz} bytes)")
-            if nf.suffix.lower() in (".json", ".md") and 0 < sz <= 4096:
-                excerpt = [ln[:240] for ln in read_text_utf8(nf, lossy=True).splitlines()[:20]]
+            if nf.suffix.lower() in (".json", ".md") and sz > 0 and nt_preview_cnt < 12:
+                nt_preview_cnt += 1
+                all_nf_lines = read_text_utf8(nf, lossy=True).splitlines()
+                excerpt = [ln[:240] for ln in all_nf_lines[:50]]
                 if excerpt:
                     lines.extend(excerpt)
+                if len(all_nf_lines) > 50:
+                    lines.append(f"... [truncated: total {len(all_nf_lines)} lines, {sz} bytes]")
 
     write_text_utf8_lf(probe_out, "\n".join(lines) + "\n")
 

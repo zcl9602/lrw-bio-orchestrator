@@ -23,7 +23,7 @@ tools:
 - **`STATUS: REJECTED` 时保留完整精度**：按“文件名 + 行号 + 具体修改指令”逐条写清，确保工程师一轮修净。
 
 只要命中以下任意一条红线，第一行必须写 `STATUS: REJECTED`，并在下方按“文件名 + 行号 + 具体修改指令”逐条列出：
-1. **环境与路径造假**：使用了未在 `servers/*.md` 登记的野生软件路径（允许调用已登记 `PIXI_BIN` 在工作区内自建 `.pixi/envs/default/bin/...` 环境）、裸调生信命令，或使用了 `conda activate`。
+1. **环境与路径造假**：使用了未在 `servers/*.md` 登记的野生软件路径（允许两类例外：① 调用已登记 `PIXI_BIN` 在工作区内自建 `.pixi/envs/default/bin/...` 环境；② `01_spec.md` 已明确指定且在 `state/smoke_test.md` 实际运行环境中验证通过的项目级环境路径，如 `.pixi/envs/*/bin`）、裸调生信命令，或使用了 `conda activate`。
 2. **违反后端与 `lrworkspace` 调度规范**：`BACKEND: lrw` 时缺少 `scripts/run.sh`（除非 `LRW_ROUTE: array` 且存在有效非空的 `scripts/commands.txt` 或 `COMMANDS_FILE`），或在 `scripts/*` / `run_smoke.sh` 内写了 `#SBATCH` / `#PBS` 注释头、嵌套调用了 `sbatch` / `qsub`；`BACKEND: local` 时缺少可执行主入口（`run.py` / `run.ps1` / `run.sh`）。
 3. **编码、语法与过度工程化藏参数**：存在明显语法错误、UTF-8 BOM 破坏 shebang、或远程 Linux `.sh` 混入 Windows CRLF 行尾；搞了 `argparse` / `optparse` 套壳、外部配置文件或绕弯子抽象，导致无法在主脚本前 25 行一眼核对输入输出与关键阈值。
 4. **偷懒、坐标/统计盲区与吞错**：存在 0/1-based 坐标错位、无故截断全量数据、只跑部分样本、留有 `TODO`、解析合并静默丢行不报计数，或用 `|| true` / `2>/dev/null` / 空 `except: pass` 屏蔽报错。
