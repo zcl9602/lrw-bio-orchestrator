@@ -97,9 +97,11 @@ python -u "$runner" watch-array <task_dir> --workspace <ws_name> --job-id <JOB_I
 # 断点续跑（接管运行中任务，或把审码意见/报错/诊断喂回工程师继续修）
 python -u "$runner" resume <task_dir> --skip-architect
 
-# 单独查看状态或取消任务
+# 单独查看状态、取消任务，或检查/一键更新插件（日常运行每 24 小时自动无感提醒，设 LRW_BIO_NO_UPDATE_CHECK=1 可关闭）
 python -u "$runner" status <task_dir> --tail 40
 python -u "$runner" cancel <task_dir>
+python -u "$runner" update --check
+python -u "$runner" update
 ```
 
 > 启动 `daemon_runner.py` 时建议直接前台执行（配合 `python -u`）以便实时看到进度输出；不要用 `> log &` 加 `tail -f /dev/null` 把输出藏起来。如想同时保存日志，用 `2>&1 | tee <log>` 即可。

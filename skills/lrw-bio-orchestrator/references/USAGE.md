@@ -39,12 +39,13 @@ python -u $runner run <任务目录> --skip-architect --backend lrw --workspace 
 # 与架构师争辩（阶段二默认自动经 Helium XHigh Co-PI 最多 3 轮预审，跳过加 --no-co-pi；确需备案强推加 --force-accept-risk）
 python -u $runner debate <任务目录> -m "你的反驳依据或补充实验背景" --auto-continue
 
-# 查状态、续跑、取消、附着监控已提交的作业阵列、补探环境
+# 单独查看状态、取消、附着监控已提交的作业阵列、补探环境、检查/一键更新插件
 python -u $runner status <任务目录> --tail 40
 python -u $runner resume <任务目录> --skip-architect
 python -u $runner cancel <任务目录>
 python -u $runner watch-array <任务目录> --workspace <工作区名> --job-id <JOB_ID> --run-dir ._lrworkspace_jobs/run.<ID> --post-action resume
 python -u $runner probe-env --backend lrw --workspace <工作区名> --tools codeml,mcscanx
+python -u $runner update --check   # 忽略 24 小时缓存立即检查更新；去掉 --check 一键安全更新（关闭自动提醒设 LRW_BIO_NO_UPDATE_CHECK=1）
 
 # 单独唤醒 CNS 美工出图 / 更新本地审美手册
 python -u $runner viz <任务目录> -f "主图用系统发育树对齐点阵图，禁用红绿，物种名斜体"

@@ -56,6 +56,7 @@ from daemon_lib.core import (
 from daemon_lib.env_probe import auto_probe_local_environment, auto_probe_lrw_environment
 from daemon_lib.mcp_bridge import LrwMcpBridge
 from daemon_lib.state import resolve_server_doc_path
+from daemon_lib.updater import cmd_update, maybe_notify_plugin_update
 from daemon_lib.viz import cmd_learn_viz, run_visual_designer_workflow
 from daemon_lib.workflow import execute_workflow
 
@@ -203,6 +204,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_lv.add_argument("-r", "--ref-file", default=None, help="供拆解学习的 CNS 顶刊参考笔记、绘图代码或文件路径")
     p_lv.add_argument("-t", "--topic", default="", help="本次学习的图表主题或数据类型说明")
 
+    p_upd = sub.add_parser("update", help="检查 GitHub 最新版本并安全快进更新插件（自动提醒默认每 24 小时检查一次）")
+    add_common_flags(p_upd, suppress_defaults=True)
+    p_upd.add_argument("--check", action="store_true", help="忽略 24 小时缓存，仅联网检查是否有新版本，不修改本地文件")
+
     return parser
 
 
@@ -210,7 +215,7 @@ def main() -> None:
     configure_stdio_utf8()
     # 兼容旧习惯 `python daemon_runner.py tasks/xxx`（未写子命令且首参是目录时自动视为 run）
     argv = sys.argv[1:]
-    known_subcmds = {"workspaces", "init", "run", "resume", "status", "cancel", "watch-array", "probe-env", "debate", "viz", "learn-viz", "-h", "--help"}
+    known_subcmds = {"workspaces", "init", "run", "resume", "status", "cancel", "watch-array", "probe-env", "debate", "viz", "learn-viz", "update", "-h", "--help"}
     if argv and argv[0] not in known_subcmds and not argv[0].startswith("-") and Path(argv[0]).exists():
         argv = ["run", *argv]
 
@@ -219,6 +224,8 @@ def main() -> None:
     if not args.subcmd:
         parser.print_help()
         sys.exit(0)
+
+    maybe_notify_plugin_update(args.subcmd, args)
 
     if args.subcmd == "workspaces":
         cmd_workspaces(args)
@@ -260,6 +267,8 @@ def main() -> None:
         run_visual_designer_workflow(task_dir=Path(args.task_dir), args=args)
     elif args.subcmd == "learn-viz":
         cmd_learn_viz(args)
+    elif args.subcmd == "update":
+        cmd_update(args)
 
 
 if __name__ == "__main__":

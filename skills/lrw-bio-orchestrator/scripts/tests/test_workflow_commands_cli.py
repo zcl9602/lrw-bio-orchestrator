@@ -14,7 +14,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import daemon_runner  # noqa: E402
-from daemon_lib import co_pi, commands, core, state, workflow, workflow_helpers  # noqa: E402
+from daemon_lib import co_pi, commands, core, state, updater, workflow, workflow_helpers  # noqa: E402
 
 
 def _setup_minimal_prompts_and_servers(root: Path) -> tuple[Path, Path]:
@@ -873,6 +873,110 @@ class TestCoPiReviewLoop(unittest.TestCase):
             self.assertIn("[DELIVERABLE] results/summary.json", ptxt)
             self.assertIn('"n": 12', ptxt)
             self.assertIn("[DELIVERABLE] results/fig1.pdf", ptxt)
+
+
+class TestUpdater(unittest.TestCase):
+    def test_update_check_cache_ttl_ancestor_guard_and_zip_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache_f = root / "cache.json"
+            p_zip = root / "plug_zip"
+            p_zip.mkdir()
+            (p_zip / "plugin.json").write_text(
+                json.dumps({"name": "lrw-bio-orchestrator", "version": "1.0.1", "repository": "https://github.com/zcl9602/lrw-bio-orchestrator"}),
+                encoding="utf-8",
+            )
+            env_patch = {"LRW_BIO_UPDATE_CACHE": str(cache_f)}
+            with (
+                mock.patch.dict("os.environ", env_patch, clear=False),
+                mock.patch.object(updater, "fetch_remote_latest", return_value={"mode": "zip", "remote_version": "1.2.0"}) as m_fetch,
+            ):
+                info1 = updater.check_plugin_update(force=False, plugin_root=p_zip)
+                assert info1 is not None
+                self.assertTrue(info1["has_update"])
+                self.assertFalse(info1["from_cache"])
+                self.assertIn("v1.0.1 → GitHub 最新 v1.2.0", updater.format_update_notice(info1))
+
+                # Second call inside 24h TTL hits cache without network call
+                info2 = updater.check_plugin_update(force=False, plugin_root=p_zip)
+                assert info2 is not None
+                self.assertTrue(info2["has_update"])
+                self.assertTrue(info2["from_cache"])
+                self.assertEqual(m_fetch.call_count, 1)
+
+            # Git mode: when remote_sha is ancestor of local HEAD (developer ahead), has_update must be False
+            p_git = root / "plug_git"
+            (p_git / ".git").mkdir(parents=True)
+            (p_git / "plugin.json").write_text(
+                json.dumps({"name": "lrw-bio-orchestrator", "version": "1.0.1"}),
+                encoding="utf-8",
+            )
+            cache_git = root / "cache_git.json"
+            with (
+                mock.patch.dict("os.environ", {"LRW_BIO_UPDATE_CACHE": str(cache_git)}, clear=False),
+                mock.patch.object(
+                    updater,
+                    "get_local_plugin_info",
+                    return_value={
+                        "plugin_root": str(p_git),
+                        "version": "1.0.1",
+                        "repo_url": "https://github.com/zcl9602/lrw-bio-orchestrator",
+                        "repo_slug": "zcl9602/lrw-bio-orchestrator",
+                        "is_git": True,
+                        "local_sha": "bbbbbbb1111111",
+                        "branch": "main",
+                    },
+                ),
+                mock.patch.object(
+                    updater,
+                    "fetch_remote_latest",
+                    return_value={"mode": "git", "remote_sha": "aaaaaaa0000000", "remote_date": "2027-01-01", "remote_message": "old"},
+                ),
+                mock.patch.object(updater, "_is_remote_ancestor_of_head", return_value=True),
+            ):
+                info_ahead = updater.check_plugin_update(force=True, plugin_root=p_git)
+                assert info_ahead is not None
+                self.assertFalse(info_ahead["has_update"])
+
+    def test_cmd_update_refuses_dirty_tree_and_fast_forwards_clean_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_git = root / "plug"
+            (p_git / ".git").mkdir(parents=True)
+            (p_git / "plugin.json").write_text(json.dumps({"name": "lrw-bio-orchestrator", "version": "1.0.1"}), encoding="utf-8")
+            args = daemon_runner.build_arg_parser().parse_args(["update"])
+
+            base_info = {
+                "plugin_root": str(p_git),
+                "version": "1.0.1",
+                "repo_url": "https://github.com/zcl9602/lrw-bio-orchestrator",
+                "repo_slug": "zcl9602/lrw-bio-orchestrator",
+                "is_git": True,
+                "local_sha": "1111111",
+                "remote_sha": "2222222",
+                "branch": "main",
+                "has_update": True,
+            }
+            # 1. Dirty worktree is refused
+            with (
+                mock.patch.object(updater, "find_plugin_root", return_value=p_git),
+                mock.patch.object(updater, "check_plugin_update", return_value=base_info),
+                mock.patch.object(updater, "_run_git", return_value=(0, " M README.md", "")),
+                self.assertRaisesRegex(RuntimeError, "未提交本地改动"),
+            ):
+                updater.cmd_update(args)
+
+            # 2. Clean main repo fast-forwards cleanly
+            with (
+                mock.patch.dict("os.environ", {"LRW_BIO_UPDATE_CACHE": str(root / "u_cache.json")}, clear=False),
+                mock.patch.object(updater, "find_plugin_root", return_value=p_git),
+                mock.patch.object(updater, "check_plugin_update", return_value=base_info),
+                mock.patch.object(updater, "_run_git", side_effect=[(0, "", ""), (0, "Fast-forward", "")]) as m_git,
+                mock.patch.object(updater, "get_local_plugin_info", return_value={**base_info, "local_sha": "2222222"}),
+            ):
+                updater.cmd_update(args)
+            self.assertEqual(m_git.call_count, 2)
+            self.assertEqual(m_git.call_args_list[1].args[1], ["pull", "--ff-only", "origin", "main"])
 
 
 if __name__ == "__main__":
