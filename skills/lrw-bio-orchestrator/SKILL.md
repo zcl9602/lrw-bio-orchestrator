@@ -6,14 +6,14 @@ description: >-
 
 # lrw-bio-orchestrator
 
-通过零 Token 守护脚本 `scripts/daemon_runner.py` 串联本插件 `agents/` 下的 **5 个异构角色**（`bio-architect`、`bio-engineer`、`bio-code-reviewer`、`bio-result-auditor`、`bio-visual-designer`），编排本地 (`local`) 与远程 `lrworkspace-mcp` (`lrw`) 双后端生信任务。
+通过零 Token 守护脚本 `scripts/daemon_runner.py` 串联本插件 `agents/` 下的 **6 个异构角色**（`bio-architect`、`bio-co-pi`、`bio-engineer`、`bio-code-reviewer`、`bio-result-auditor`、`bio-visual-designer`），编排本地 (`local`) 与远程 `lrworkspace-mcp` (`lrw`) 双后端生信任务。
 
 ## 硬性上下文约束（防误读浪费额度）
 
-- 主对话**禁止读取**：`scripts/daemon_runner.py` 源码、`references/USAGE.md`、`visual-memory/*`，以及除 `bio-architect.md` 外的其他角色 `.md`（它们由守护脚本在独立子进程里自动加载）。
+- 主对话**禁止读取**：`scripts/daemon_runner.py` 源码、`references/USAGE.md`、`visual-memory/*`，以及除 `bio-architect.md` 和阶段二预审用的 `bio-co-pi.md` 外的其他角色 `.md`（它们由守护脚本在独立子进程里自动加载）。
 - **严禁主对话绕过闭环亲自干活**：一旦进入 `lrw-bio-orchestrator` 任务，主对话**禁止**直接手改业务脚本 `scripts/*`、直接调 `workspace_write_file` 上传业务脚本、或绕开 `daemon_runner.py` 直接调 `workspace_submit` / `workspace_run` 提交计算作业与设短定时器轮询。无论遇到熔断（`ESCALATED_STATIC_REVIEW` / `EXEC_FAILED` / `AUDIT_RETRY` / `CIRCUIT_BROKEN`）还是发现运行太慢需要优化加速，**一律走完整闭环**：架构师判断（纯工程问题免打扰用户直接出 `03_escalation.md` 或修订意见）→ `daemon_runner.py resume <任务目录> --skip-architect`（自动喂给工程师改码 → 实际环境极小数据 `smoke_test` → 异构审码 → 哈希锁 → 守护提交与零额度监控 → 终审归档）；并行作业阵列走 `--lrw-route array` 或 `watch-array`。
 - **插件自身缺陷先记账、完事再交互改进**：若报错、误拦或返工根因来自本插件自身的硬编码、提示词冲突或不合理默认设置（不是普通任务脚本 bug），先让 `bio-architect` 记录证据到 `<任务目录>/state/plugin_feedback.md` 并推 `[异常]`，**不要在任务中途静默改动插件**；等当前任务完成后，再向用户提出交互式讨论（根因证据、改法与副作用），确认后再改插件并验证。
-- 仅在用户主动启动新任务、需要先创建架构师 subagent 时，读取一次本插件目录下的 `agents/bio-architect.md`（相对本 `SKILL.md` 为 `../../agents/bio-architect.md`）作为系统提示词。
+- 仅在用户主动启动新任务、需要先创建架构师 subagent 时，读取一次本插件目录下的 `agents/bio-architect.md`（相对本 `SKILL.md` 为 `../../agents/bio-architect.md`）作为系统提示词；仅在进入阶段二方法蓝图 Co-PI 预审时，读取一次 `agents/bio-co-pi.md`（相对本 `SKILL.md` 为 `../../agents/bio-co-pi.md`）创建 `bio-co-pi` subagent。
 - 查集群目录、读文件、看日志等零散操作直接走 `lrworkspace` MCP，不要进本技能流程。
 - `helium` 模型默认固定 **`xhigh`**，不使用 `high` 档位。
 
@@ -33,9 +33,15 @@ description: >-
 
 1. **第一步立即创建架构师 subagent 并与用户充分讨论**：调用 `define_subagent` 定义 `bio-architect`（`EnableWriteTools: false`, `EnableMCPTools: false`, `EnableSubagentTools: false`，系统提示词取自本插件目录下的 `agents/bio-architect.md`，相对本 `SKILL.md` 为 `../../agents/bio-architect.md`），随即调用 `invoke_subagent`（`Role: "Bio Architect"`；按角色要求使用 `Gemini Neon (High)`，否则 `inherit`），直接把任务目标、已知输入/工作区、对应 `servers/*.md` 路径和精简摘要（仅调度器/核数内存/已核实工具名/未预装项，**不要粘贴全文**），以及项目根目录的 **`PROJECT_MAP.md` 路径（若存在）** 交给它先做前提审视与方案设计。
    - **可选省轮次捷径（非硬门槛）**：若已明确工作区或任务目录，可先运行 1 条零 Token `python $runner init [任务目录] --backend lrw --workspace <工作区名>` 一次拿齐精简环境索引、`servers/*.md` 路径与 `PROJECT_MAP.md` 摘要（省略 `[任务目录]` 时纯只读不建目录），省去反复调 `workspace_status`/`workspace_cluster_info`/读档案；需要探查真实原始数据文件或上游表头时，照常按需用 `lrworkspace` MCP。
-   - **强制两段过审 + 阶段二落盘可读蓝图（工作内容 + 方法细节缺一不可）**：架构师每轮按“目标 → 输入 → 方法细节 → 拆分 → 验收”的顺序聚焦当前阶段相关的所有问题并推进，且必须完整走完两段过审：
-     1. **阶段一（`STATUS: DEBATE [阶段一：工作内容与前提确认]`）**：对齐科学目标、前提与盲区、输入/样本/参考版本、暂不做什么及长任务拆份；
-     2. **阶段二（`STATUS: DEBATE [阶段二：方法细节确认]`）**：直接输出完整的 Markdown 方法蓝图草稿（覆盖：科学目的与暂不做什么、输入/输出流向表、逐步软件/自写脚本与预期核心命令骨架、关键参数决策表、并行策略与验收/停止条件、待研究者拍板项）。**主对话必须立即把阶段二蓝图草稿写入 `<任务目录>/01_method_draft.md` 并给出可点击链接**，方便用户在编辑器中逐条核对；每轮修订原地更新该文件。
+   - **强制两段过审 + 阶段二默认 Co-PI 异构红队预审 + 落盘可读蓝图（工作内容 + 方法细节缺一不可）**：架构师每轮按“目标 → 输入 → 方法细节 → 拆分 → 验收”的顺序聚焦当前阶段相关的所有问题并推进，且必须完整走完两段过审：
+     1. **阶段一（`STATUS: DEBATE [阶段一：工作内容与前提确认]`）**：由 `bio-architect`（`Neon High`）与研究者对齐科学目标、前提与盲区、输入/样本/参考版本、暂不做什么及长任务拆份（**阶段一不启动 Co-PI**，避免前提未对齐前白吵）。
+     2. **阶段二初稿 → 默认 Co-PI 异构红队预审（`bio-co-pi`，`Gemini Helium (XHigh)`，最多 3 轮，早停 + 增量补丁）**：阶段一确认、架构师写出阶段二方法蓝图初稿后，**在交给研究者审阅前**默认自动执行（仅当用户明确要求“跳过 Co-PI”时跳过）：
+        - 主对话读取一次 `agents/bio-co-pi.md`（`../../agents/bio-co-pi.md`），用 `define_subagent`（`EnableWriteTools: false`, `EnableMCPTools: false`, `EnableSubagentTools: false`）+ `invoke_subagent`（`Role: "Bio Co-PI"`, `Model: "Gemini Helium (XHigh)"`）拉起只读 `bio-co-pi` subagent，喂入阶段一对齐结论、蓝图初稿、`PROJECT_MAP.md`（如有）与精简环境索引；
+        - Co-PI 沿用科研课题思考框架（定问题类型、双维度分离科学价值与证据边界、主动找关键盲区、判别力优先与“暂不做”/停止条件、衔接历史未决项），输出严控 **≤ 100 行**，首行 `STATUS: APPROVED` 或 `STATUS: REVISE`，列清 `BLOCKER`（必须改）、`UNREASONABLE`（不合理设计与推进改进理由）、`QUESTION`（待研究者拍板/核实项）与 `ROUND_SUMMARY`；
+        - **第 1 轮即 `STATUS: APPROVED`**：立即早停，直接把 Co-PI 结论与 `QUESTION` 附进蓝图交付研究者（零额外架构师轮次）；
+        - **中间 `STATUS: REVISE` 轮次（第 1～2 轮）**：把 Co-PI 意见发给 `bio-architect`，强制要求 `MODE = CO_PI_DELTA` **只吐逐条回应与局部补丁，严禁重写全文**；再把紧凑补丁通过 `send_message` 转发给同一热会话 `bio-co-pi` 核销；
+        - **收敛定稿（第 2～3 轮 `APPROVED` 或满 3 轮上限）**：让 `bio-architect` 按 `MODE = CO_PI_CONSOLIDATE` 一次性把已采纳补丁合并进完整阶段二蓝图，并附紧凑的「Co-PI 异构预审结论与残留分歧（Helium XHigh）」及 `QUESTION`。
+     3. **阶段二交付研究者确认（`STATUS: DEBATE [阶段二：方法细节确认]`）**：**主对话立即把经 Co-PI 预审收敛后的完整蓝图写入 `<任务目录>/01_method_draft.md` 并给出可点击链接**（覆盖：科学目的与暂不做什么、输入/输出流向表、逐步软件/自写脚本与预期核心命令骨架、关键参数决策表、并行策略与验收/停止条件、Co-PI 预审结论与残留分歧、待研究者拍板项），方便用户在编辑器中逐条核对；后续小幅微调原地更新该文件，不再重复触发 3 轮 Co-PI。
      主对话原样转达待拍板项（合适时可用 `ask_question` 或自然对话交互），等用户回应后再用 `send_message` 回传同一架构师 subagent；**若架构师跳过阶段二直接输出 `01_spec.md`，主对话禁止落盘，必须立刻打回要求补走「阶段二：方法细节确认」并输出可读方法蓝图**；严禁主对话替用户默认确认或跳过讨论；
    - **与 `/goal` 协作边界（防冲突）**：立项两段过审期间严禁因为处于 `/goal` 模式而跳过讨论或代用户拍板；只有两段过审完成、签发 `01_spec.md` 并交给 `daemon_runner.py` 后，才进入 `/goal` 无人值守执行阶段（期间严禁主动轮询或绕开 `daemon_runner.py` 手改脚本，被动等待回调与子代理摘要）；
    - **定稿后代码问题免打扰**：方案一旦在首轮讨论确定，后续因纯代码/工程问题（不改变科学问题、分组、核心阈值或输入输出契约）需要架构师时，由架构师自行拍板推进，不再拉起用户讨论（仅发 `[摘要]`）；涉及科学契约变更或真实数据异常时才交回用户；
@@ -78,7 +84,7 @@ python -u $runner probe-env --backend lrw --workspace <工作区名> --tools cod
 python -u $runner run <任务目录> --skip-architect --backend lrw --workspace <工作区名>
 python -u $runner run <任务目录> --skip-architect -i --with-viz
 
-# 若完全交给脚本托管立项与多轮争辩（不先建对话内 subagent）
+# 若完全交给脚本托管立项与多轮争辩（默认在阶段二蓝图交付用户前自动运行最多 3 轮 Helium XHigh Co-PI 预审；跳过加 --no-co-pi）
 python -u $runner run <任务目录> -i --with-viz
 python -u $runner debate <任务目录> -m "反驳依据或补充实验背景" --auto-continue  # 强推加 --force-accept-risk
 

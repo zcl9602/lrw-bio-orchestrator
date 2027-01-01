@@ -2,7 +2,7 @@
   "name": "lrw-bio-orchestrator",
   "displayName": "LRW Bio Orchestrator",
   "version": "1.0.1",
-  "description": "Multi-agent bioinformatics orchestration plugin (architect, engineer, code reviewer, result auditor, visual designer) with a zero-token daemon runner, actual-environment smoke testing, Slurm/PBS array monitoring, and bundled lrworkspace SSH/HPC MCP integration.",
+  "description": "Multi-agent bioinformatics orchestration plugin (architect, heterogeneous Co-PI, engineer, code reviewer, result auditor, visual designer) with a zero-token daemon runner, actual-environment smoke testing, Slurm/PBS array monitoring, and bundled lrworkspace SSH/HPC MCP integration.",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/zcl9602/lrw-bio-orchestrator",
   "suggestedPrompts": [

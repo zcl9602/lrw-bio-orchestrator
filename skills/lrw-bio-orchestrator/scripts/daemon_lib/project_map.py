@@ -64,11 +64,13 @@ def load_project_map_excerpt(map_path: Path, max_chars: int = 3500) -> str:
 
 def _looks_like_method_blueprint(debate_text: str) -> bool:
     first_lines = "\n".join(debate_text.splitlines()[:5])
+    if "阶段一" in first_lines and "阶段二" not in first_lines:
+        return False
     if "阶段二" in first_lines or "方法细节" in first_lines:
         return True
     markers = ("关键参数", "预期命令", "输入/输出", "输入输出", "命令骨架", "Step 1", "步骤 1")
     hits = sum(1 for m in markers if m in debate_text)
-    return hits >= 2
+    return hits >= 3
 
 
 def sync_method_draft_file(task_dir: Path, debate_text: str) -> Path | None:

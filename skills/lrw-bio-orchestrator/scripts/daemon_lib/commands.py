@@ -13,9 +13,13 @@ from typing import TYPE_CHECKING, Any
 
 from .agy_client import read_first_status_line, run_agy_agent
 from .backends import query_local_job_once, query_lrw_job_once
+from .co_pi import is_stage2_method_draft, run_co_pi_blueprint_review
 from .core import (
     AGY_EXHIGH_FLAG,
+    DEFAULT_MAX_CO_PI_ROUNDS,
     DEFAULT_POLL_LRW_SEC,
+    MODEL_ARCHITECT,
+    MODEL_CO_PI,
     _is_helium_model,
     discover_lrw_mcp_binary,
     find_real_bash,
@@ -143,7 +147,31 @@ def cmd_debate(args: argparse.Namespace) -> None:
     if first.startswith(("STATUS: DEBATE", "NEED_DEBATE:", "NEED_HUMAN:")):
         body = spec_text.strip()
         spec_file.unlink(missing_ok=True)
-        write_text_utf8_lf(debate_file, debate_file.read_text(encoding="utf-8-sig").rstrip() + f"\n\n## [架构师追问/反驳 @ {now_iso()}]\n{body}\n")
+        prev_debate_txt = debate_file.read_text(encoding="utf-8-sig") if debate_file.is_file() else ""
+        co_pi_done = bool((watch.get("co_pi_review") or {}).get("completed"))
+        if (
+            first.startswith(("STATUS: DEBATE", "NEED_DEBATE:"))
+            and not getattr(args, "no_co_pi", False)
+            and not co_pi_done
+            and is_stage2_method_draft(body)
+        ):
+            body, _ = run_co_pi_blueprint_review(
+                task_dir=task_dir,
+                draft_text=body,
+                req_text=req_file.read_text(encoding="utf-8-sig"),
+                debate_text=prev_debate_txt,
+                docs_text=docs_text,
+                hint_block=hint_block,
+                pm_block=pm_block,
+                prompts_dir=prompts_dir,
+                watch=watch,
+                architect_model=getattr(args, "architect_model", MODEL_ARCHITECT),
+                co_pi_model=getattr(args, "co_pi_model", MODEL_CO_PI),
+                agy_bin=args.agy_bin,
+                agy_mode=args.agy_mode,
+                max_rounds=getattr(args, "max_co_pi_rounds", DEFAULT_MAX_CO_PI_ROUNDS),
+            )
+        write_text_utf8_lf(debate_file, prev_debate_txt.rstrip() + f"\n\n## [架构师追问/反驳 @ {now_iso()}]\n{body}\n")
         draft_path = sync_method_draft_file(task_dir, body)
         watch["phase"] = "DEBATING"
         save_watch_state(task_dir, watch)

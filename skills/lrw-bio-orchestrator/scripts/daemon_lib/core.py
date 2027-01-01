@@ -18,6 +18,9 @@ from typing import TYPE_CHECKING, Any
 MODEL_ARCHITECT = os.environ.get("AGY_MODEL_ARCHITECT", "neon")            # High: 科学质疑、与用户争辩、立项与熔断诊断
 
 
+MODEL_CO_PI = os.environ.get("AGY_MODEL_CO_PI", "helium")                  # xhigh: 与 Neon High 架构师跨底座异构红队预审（最多 3 轮）
+
+
 MODEL_ENGINEER_BASE = os.environ.get("AGY_MODEL_ENGINEER", "helium")       # xhigh: 平铺直白生信代码快速生成（默认不用 high）
 
 
@@ -51,6 +54,9 @@ DEFAULT_MAX_EXEC_RETRIES = 3
 
 
 DEFAULT_MAX_STATIC_REVIEWS = 4
+
+
+DEFAULT_MAX_CO_PI_ROUNDS = 3
 
 
 DEFAULT_POLL_LOCAL_SEC = 10
@@ -288,6 +294,7 @@ def resolve_role_prompt_file(prompts_dir: Path, role_key: str) -> Path:
     """兼容 agents/bio-*.md 命名与 prompts/01_*.md 命名"""
     mapping = {
         "architect": ("bio-architect.md", "01_architect.md"),
+        "co_pi": ("bio-co-pi.md", "06_co_pi.md"),
         "engineer": ("bio-engineer.md", "02_engineer.md"),
         "code_reviewer": ("bio-code-reviewer.md", "03_code_reviewer.md"),
         "result_auditor": ("bio-result-auditor.md", "04_result_auditor.md"),

@@ -14,7 +14,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import daemon_runner  # noqa: E402
-from daemon_lib import commands, core, state, workflow, workflow_helpers  # noqa: E402
+from daemon_lib import co_pi, commands, core, state, workflow, workflow_helpers  # noqa: E402
 
 
 def _setup_minimal_prompts_and_servers(root: Path) -> tuple[Path, Path]:
@@ -24,6 +24,7 @@ def _setup_minimal_prompts_and_servers(root: Path) -> tuple[Path, Path]:
     servers_dir.mkdir(parents=True, exist_ok=True)
     for fname in (
         "bio-architect.md",
+        "bio-co-pi.md",
         "bio-engineer.md",
         "bio-code-reviewer.md",
         "bio-result-auditor.md",
@@ -63,6 +64,21 @@ class TestDaemonRunnerCli(unittest.TestCase):
         args3 = parser.parse_args(["workspaces"])
         self.assertEqual(args3.agy_bin, "agy")
         self.assertFalse(args3.allow_carbon_rescue)
+
+        args4 = parser.parse_args([
+            "--co-pi-model", "helium",
+            "run", "tasks/demo",
+            "--no-co-pi",
+            "--max-co-pi-rounds", "2",
+        ])
+        self.assertEqual(args4.co_pi_model, "helium")
+        self.assertTrue(args4.no_co_pi)
+        self.assertEqual(args4.max_co_pi_rounds, 2)
+
+        args5 = parser.parse_args(["run", "tasks/demo"])
+        self.assertEqual(args5.co_pi_model, "helium")
+        self.assertFalse(args5.no_co_pi)
+        self.assertEqual(args5.max_co_pi_rounds, 3)
 
 
 class TestWorkflowAndHelpers(unittest.TestCase):
@@ -414,16 +430,18 @@ class TestWorkflowAndHelpers(unittest.TestCase):
                 role = kwargs["role"]
                 if role == "engineer":
                     eng_round += 1
+                    p = tdir / "scripts" / "run.py"
                     if eng_round == 2:
-                        p = tdir / "scripts" / "run.py"
                         p.write_text(p.read_text(encoding="utf-8").replace("V_5 = 5", "V_5 = 55"), encoding="utf-8")
+                    elif eng_round == 3:
+                        p.write_text(p.read_text(encoding="utf-8").replace("V_6 = 6", "V_6 = 66"), encoding="utf-8")
                     return "ok"
                 if role == "code_reviewer":
                     rev_calls.append(dict(kwargs))
                     out_f = kwargs["expected_output_file"]
                     assert isinstance(out_f, Path)
-                    if len(rev_calls) == 1:
-                        out_f.write_text("STATUS: REJECTED\nChange V_5 to 55\n", encoding="utf-8")
+                    if len(rev_calls) in (1, 2):
+                        out_f.write_text("STATUS: REJECTED\nFix next item\n", encoding="utf-8")
                         return "STATUS: REJECTED\n"
                     out_f.write_text("STATUS: APPROVED\n", encoding="utf-8")
                     return "STATUS: APPROVED\n"
@@ -435,16 +453,20 @@ class TestWorkflowAndHelpers(unittest.TestCase):
             ):
                 workflow.execute_workflow(tdir, args, is_resume=False)
 
-            self.assertEqual(len(rev_calls), 2)
-            # Round 1: full review (>=80 lines -> high, delta_instruction=None)
+            self.assertEqual(len(rev_calls), 3)
+            # Round 1: full review defaults to medium even when >=80 lines (delta_instruction=None)
             self.assertIsNone(rev_calls[0]["delta_instruction"])
-            self.assertEqual(rev_calls[0]["thinking"], "high")
+            self.assertEqual(rev_calls[0]["thinking"], "medium")
             self.assertEqual(rev_calls[0]["session_key"], "code_reviewer")
-            # Round 2: incremental review (small diff -> medium, delta_instruction carries diff & omits utils.py body)
+            # Round 2: incremental review stays medium (small diff, delta_instruction carries diff & omits utils.py body)
             self.assertIsNotNone(rev_calls[1]["delta_instruction"])
             self.assertEqual(rev_calls[1]["thinking"], "medium")
             self.assertIn("+V_5 = 55", str(rev_calls[1]["delta_instruction"]))
             self.assertNotIn("K_40 = 40", str(rev_calls[1]["delta_instruction"]))
+            # Round 3: rev_round >= 3 escalates automatically to high while keeping warm session delta
+            self.assertIsNotNone(rev_calls[2]["delta_instruction"])
+            self.assertEqual(rev_calls[2]["thinking"], "high")
+            self.assertIn("+V_6 = 66", str(rev_calls[2]["delta_instruction"]))
             self.assertTrue((tdir / "state" / "review_baseline.json").is_file())
 
 
@@ -611,6 +633,208 @@ class TestCommands(unittest.TestCase):
             ):
                 workflow.execute_workflow(t_new, args_run, is_resume=False)
             self.assertEqual(rev_count, 1)
+
+
+class TestCoPiReviewLoop(unittest.TestCase):
+    def test_stage2_detection_and_verdict_parser(self) -> None:
+        self.assertFalse(
+            co_pi.is_stage2_method_draft(
+                "STATUS: DEBATE [阶段一：工作内容与前提确认]\n输入/输出 与 关键参数 先对齐范围"
+            )
+        )
+        self.assertTrue(
+            co_pi.is_stage2_method_draft("STATUS: DEBATE [阶段二：方法细节确认]\n## 1. 科学目的")
+        )
+        self.assertEqual(co_pi.parse_co_pi_verdict("### **STATUS: APPROVED**\n- ok"), "STATUS: APPROVED")
+        self.assertEqual(co_pi.parse_co_pi_verdict("> STATUS: REVISE\n- fix"), "STATUS: REVISE")
+
+    def test_co_pi_round1_early_stop_zero_extra_architect_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prompts_dir, _ = _setup_minimal_prompts_and_servers(root)
+            tdir = root / "t_copi_r1"
+            tdir.mkdir()
+            watch: dict[str, object] = {"phase": "DEBATING"}
+            calls: list[dict[str, object]] = []
+
+            def _fake_agy(**kwargs: object) -> str:
+                calls.append(dict(kwargs))
+                return (
+                    "STATUS: APPROVED\n\n"
+                    "### BLOCKER（必须修改的硬伤）\n- 无\n\n"
+                    "### UNREASONABLE（不合理设计与改进建议）\n- 无\n\n"
+                    "### QUESTION（需研究者拍板或核实的未决前提）\n- 确认外群物种版本\n"
+                )
+
+            with mock.patch.object(co_pi, "run_agy_agent", side_effect=_fake_agy):
+                final_draft, meta = co_pi.run_co_pi_blueprint_review(
+                    task_dir=tdir,
+                    draft_text="STATUS: DEBATE [阶段二：方法细节确认]\n## Step 1\n",
+                    req_text="Test req",
+                    debate_text="Stage 1 aligned",
+                    docs_text="env",
+                    hint_block="local",
+                    pm_block="",
+                    prompts_dir=prompts_dir,
+                    watch=watch,
+                )
+
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["role"], "co_pi")
+            self.assertEqual(calls[0]["model"], "helium")
+            self.assertEqual(calls[0]["thinking"], "xhigh")
+            self.assertEqual(meta["rounds"], 1)
+            self.assertEqual(meta["verdict"], "APPROVED")
+            self.assertTrue(final_draft.startswith("STATUS: DEBATE [阶段二：方法细节确认]"))
+            self.assertIn("确认外群物种版本", final_draft)
+            self.assertTrue((tdir / "state" / "co_pi_review.md").is_file())
+
+    def test_co_pi_multi_round_delta_only_and_max_rounds_dispute(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prompts_dir, _ = _setup_minimal_prompts_and_servers(root)
+
+            # Case A: Round 1 REVISE -> Architect DELTA -> Round 2 APPROVED -> Consolidate
+            t1 = root / "t_copi_r2"
+            t1.mkdir()
+            watch1: dict[str, object] = {"phase": "DEBATING"}
+            calls1: list[dict[str, object]] = []
+
+            def _fake_r2(**kwargs: object) -> str:
+                calls1.append(dict(kwargs))
+                role = kwargs["role"]
+                if role == "co_pi" and len([c for c in calls1 if c["role"] == "co_pi"]) == 1:
+                    return "STATUS: REVISE\n### BLOCKER\n1. Missing batch correction\n"
+                if role == "architect_co_pi_delta":
+                    return "MODE: CO_PI_DELTA\n1. [采纳修改] Add combat batch correction in Step 2.\n"
+                if role == "co_pi":
+                    return "STATUS: APPROVED\n### ROUND_SUMMARY\n- [已解决] batch correction added\n"
+                if role == "architect_co_pi_consolidate":
+                    # Intentionally omit leading STATUS line to test header preservation guard
+                    return "## 1. Consolidated Method Blueprint\n### Co-PI 异构预审结论与残留分歧\n- 2 rounds converged\n"
+                raise AssertionError(f"Unexpected role: {role}")
+
+            with mock.patch.object(co_pi, "run_agy_agent", side_effect=_fake_r2):
+                out1, meta1 = co_pi.run_co_pi_blueprint_review(
+                    task_dir=t1,
+                    draft_text="STATUS: DEBATE [阶段二：方法细节确认]\n## Draft\n",
+                    req_text="Req",
+                    debate_text="Stage 1",
+                    docs_text="env",
+                    hint_block="local",
+                    pm_block="",
+                    prompts_dir=prompts_dir,
+                    watch=watch1,
+                )
+
+            self.assertEqual([c["role"] for c in calls1], ["co_pi", "architect_co_pi_delta", "co_pi", "architect_co_pi_consolidate"])
+            self.assertIn("严禁重写全文", str(calls1[1]["delta_instruction"]))
+            self.assertIn("Add combat batch correction", str(calls1[2]["delta_instruction"]))
+            self.assertTrue(out1.startswith("STATUS: DEBATE [阶段二：方法细节确认]"))
+            self.assertEqual(meta1["rounds"], 2)
+            self.assertEqual(meta1["verdict"], "APPROVED")
+
+            # Case B: Max 3 rounds cap with residual disagreement
+            t2 = root / "t_copi_r3"
+            t2.mkdir()
+            watch2: dict[str, object] = {"phase": "DEBATING"}
+            calls2: list[dict[str, object]] = []
+
+            def _fake_r3(**kwargs: object) -> str:
+                calls2.append(dict(kwargs))
+                role = kwargs["role"]
+                if role == "co_pi":
+                    return "STATUS: REVISE\n### UNREASONABLE\n1. Prefer array over single node\n"
+                if role == "architect_co_pi_delta":
+                    return "MODE: CO_PI_DELTA\n1. [有据反驳] Small dataset fits single node.\n"
+                if role == "architect_co_pi_consolidate":
+                    return "STATUS: DEBATE [阶段二：方法细节确认]\n## Final\n### Co-PI 异构预审结论与残留分歧\n- 保留分歧给用户拍板\n"
+                raise AssertionError(f"Unexpected role: {role}")
+
+            with mock.patch.object(co_pi, "run_agy_agent", side_effect=_fake_r3):
+                out2, meta2 = co_pi.run_co_pi_blueprint_review(
+                    task_dir=t2,
+                    draft_text="STATUS: DEBATE [阶段二：方法细节确认]\n## Draft\n",
+                    req_text="Req",
+                    debate_text="Stage 1",
+                    docs_text="env",
+                    hint_block="local",
+                    pm_block="",
+                    prompts_dir=prompts_dir,
+                    watch=watch2,
+                    max_rounds=3,
+                )
+
+            self.assertEqual(
+                [c["role"] for c in calls2],
+                ["co_pi", "architect_co_pi_delta", "co_pi", "architect_co_pi_delta", "co_pi", "architect_co_pi_consolidate"],
+            )
+            self.assertEqual(meta2["rounds"], 3)
+            self.assertEqual(meta2["verdict"], "DISPUTED_MAX_ROUNDS")
+            self.assertIn("保留分歧给用户拍板", out2)
+
+    def test_cmd_debate_triggers_co_pi_once_on_stage2_and_honors_no_co_pi(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prompts_dir, servers_dir = _setup_minimal_prompts_and_servers(root)
+            tdir = root / "t_deb_copi"
+            tdir.mkdir()
+            (tdir / "00_request.md").write_text("Compare orthologous splicing\n", encoding="utf-8")
+
+            stage2_body = (
+                "STATUS: DEBATE [阶段二：方法细节确认]\n"
+                "## 1. 科学目的\n## 2. 输入/输出\n## 3. Step 1 预期命令\n## 4. 关键参数\n"
+            )
+
+            def _emit_stage2(**kwargs: object) -> str:
+                out_f = kwargs["expected_output_file"]
+                assert isinstance(out_f, Path)
+                out_f.write_text(stage2_body, encoding="utf-8")
+                return stage2_body
+
+            # 1. With --no-co-pi: Co-PI is skipped
+            args_skip = daemon_runner.build_arg_parser().parse_args([
+                "--prompts-dir", str(prompts_dir),
+                "--servers-dir", str(servers_dir),
+                "debate", str(tdir), "-m", "Stage 1 confirmed", "--no-co-pi",
+            ])
+            with (
+                mock.patch.object(commands, "run_agy_agent", side_effect=_emit_stage2),
+                mock.patch.object(commands, "run_co_pi_blueprint_review") as mocked_copi_skip,
+            ):
+                commands.cmd_debate(args_skip)
+            mocked_copi_skip.assert_not_called()
+
+            # 2. Default ON: Co-PI runs on Stage 2 draft and sets watch["co_pi_review"]["completed"]=True
+            args_on = daemon_runner.build_arg_parser().parse_args([
+                "--prompts-dir", str(prompts_dir),
+                "--servers-dir", str(servers_dir),
+                "debate", str(tdir), "-m", "Proceed to Stage 2",
+            ])
+
+            def _fake_copi(**kwargs: object) -> tuple[str, dict[str, object]]:
+                w = kwargs["watch"]
+                assert isinstance(w, dict)
+                meta = {"completed": True, "rounds": 1, "verdict": "APPROVED"}
+                w["co_pi_review"] = meta
+                state.save_watch_state(tdir, w)
+                return stage2_body + "\n### Co-PI 异构预审结论\n- ok\n", meta
+
+            with (
+                mock.patch.object(commands, "run_agy_agent", side_effect=_emit_stage2),
+                mock.patch.object(commands, "run_co_pi_blueprint_review", side_effect=_fake_copi) as mocked_copi_on,
+            ):
+                commands.cmd_debate(args_on)
+            mocked_copi_on.assert_called_once()
+            self.assertIn("Co-PI 异构预审结论", (tdir / "01_method_draft.md").read_text(encoding="utf-8"))
+
+            # 3. Follow-up user tweak on Stage 2 does NOT re-trigger Co-PI once completed
+            with (
+                mock.patch.object(commands, "run_agy_agent", side_effect=_emit_stage2),
+                mock.patch.object(commands, "run_co_pi_blueprint_review") as mocked_copi_again,
+            ):
+                commands.cmd_debate(args_on)
+            mocked_copi_again.assert_not_called()
 
 
 if __name__ == "__main__":

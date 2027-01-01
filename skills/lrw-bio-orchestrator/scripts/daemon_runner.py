@@ -41,9 +41,11 @@ from daemon_lib.commands import (
     cmd_workspaces,
 )
 from daemon_lib.core import (
+    DEFAULT_MAX_CO_PI_ROUNDS,
     DEFAULT_MAX_EXEC_RETRIES,
     DEFAULT_MAX_STATIC_REVIEWS,
     MODEL_ARCHITECT,
+    MODEL_CO_PI,
     MODEL_CODE_REVIEWER,
     MODEL_ENGINEER_BASE,
     MODEL_RESULT_AUDITOR,
@@ -68,6 +70,7 @@ def add_common_flags(p: argparse.ArgumentParser, suppress_defaults: bool = False
     p.add_argument("--prompts-dir", default=_d(None), help="Agent 定义目录 (默认自动定位 .agent/agents)")
     p.add_argument("--servers-dir", default=_d(None), help="环境档案目录 (默认自动定位 servers/)")
     p.add_argument("--architect-model", default=_d(MODEL_ARCHITECT), help=f"架构师模型 (默认 {MODEL_ARCHITECT})")
+    p.add_argument("--co-pi-model", default=_d(MODEL_CO_PI), help=f"阶段二异构 Co-PI 红队审稿模型 (默认 {MODEL_CO_PI}，固定 xhigh)")
     p.add_argument("--engineer-model", default=_d(MODEL_ENGINEER_BASE), help=f"生信工程师模型 (默认 {MODEL_ENGINEER_BASE}，固定 xhigh)")
     p.add_argument("--reviewer-model", default=_d(MODEL_CODE_REVIEWER), help=f"代码审核员模型 (默认 {MODEL_CODE_REVIEWER}，与工程师跨底座异构)")
     p.add_argument("--auditor-model", default=_d(MODEL_RESULT_AUDITOR), help=f"结果审核员模型 (默认 {MODEL_RESULT_AUDITOR})")
@@ -106,6 +109,8 @@ def add_execution_override_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--with-viz", action="store_true", help="结果审核 PASS 后自动唤醒 CNS 美工 Agent 生成多方案图表并沉淀审美记录")
     p.add_argument("--dry-run", action="store_true", help="仅走完立项->写码->smoke_test->异构代码审核->哈希上锁，不实际启动运行")
     p.add_argument("--skip-architect", action="store_true", help="已有手写 01_spec.md 时直接跳过架构师立项")
+    p.add_argument("--no-co-pi", action="store_true", help="跳过阶段二方法蓝图的 Co-PI 异构红队预审（默认开启）")
+    p.add_argument("--max-co-pi-rounds", type=int, default=DEFAULT_MAX_CO_PI_ROUNDS, help=f"阶段二方法蓝图 Architect↔Co-PI 最大互审轮数 (默认 {DEFAULT_MAX_CO_PI_ROUNDS}，无硬伤立即早停)")
     p.add_argument("--poll-interval", type=int, default=None, help="状态轮询间隔秒数 (默认本地 10s，远程 60s)")
     p.add_argument("--max-exec-retries", type=int, default=DEFAULT_MAX_EXEC_RETRIES, help="最大运行/结果打回重试轮数 (默认 3)")
     p.add_argument("--max-static-reviews", type=int, default=DEFAULT_MAX_STATIC_REVIEWS, help="单轮提交前最大静态审核打回次数 (默认 4)")

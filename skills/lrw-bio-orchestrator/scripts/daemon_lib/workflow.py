@@ -15,12 +15,15 @@ from .agy_client import (
     save_review_baseline,
 )
 from .backends import launch_local_job, launch_lrw_array_job, launch_lrw_job
+from .co_pi import is_stage2_method_draft, run_co_pi_blueprint_review
 from .core import (
     AGY_EXHIGH_FLAG,
+    DEFAULT_MAX_CO_PI_ROUNDS,
     DEFAULT_POLL_LOCAL_SEC,
     DEFAULT_POLL_LRW_SEC,
     MODEL_ARCHITECT,
     MODEL_CARBON_RESCUE,
+    MODEL_CO_PI,
     _is_helium_model,
     discover_lrw_mcp_binary,
     now_iso,
@@ -52,7 +55,6 @@ from .state import (
     TaskProcessLock,
     build_effective_target,
     calc_scripts_sha256,
-    list_clean_script_files,
     load_watch_state,
     parse_spec_header,
     print_plugin_feedback_reminder,
@@ -241,6 +243,36 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
             arch_challenge = spec_file.read_text(encoding="utf-8-sig").strip()
             spec_file.unlink(missing_ok=True)
             prev_debate = debate_file.read_text(encoding="utf-8-sig") if debate_file.is_file() else ""
+            co_pi_done = bool((watch.get("co_pi_review") or {}).get("completed"))
+            if (
+                is_debate
+                and not getattr(args, "no_co_pi", False)
+                and not co_pi_done
+                and is_stage2_method_draft(arch_challenge)
+            ):
+                pref_doc_cp = cli_overrides.get("server_doc") or (
+                    "local" if cli_overrides.get("backend") == "local" else cli_overrides.get("workspace")
+                )
+                docs_cp = build_architect_env_index(servers_dir, preferred_doc=str(pref_doc_cp) if pref_doc_cp else None)
+                hint_cp = "\n".join(f"- {k.upper()}: {v}" for k, v in cli_overrides.items()) or "(按环境档案自动匹配)"
+                pm_cp = load_project_map_excerpt(project_map_path)
+                req_cp = req_file.read_text(encoding="utf-8-sig") if req_file.is_file() else ""
+                arch_challenge, _ = run_co_pi_blueprint_review(
+                    task_dir=task_dir,
+                    draft_text=arch_challenge,
+                    req_text=req_cp,
+                    debate_text=prev_debate,
+                    docs_text=docs_cp,
+                    hint_block=hint_cp,
+                    pm_block=f"\n\n{pm_cp}" if pm_cp else "",
+                    prompts_dir=prompts_dir,
+                    watch=watch,
+                    architect_model=getattr(args, "architect_model", MODEL_ARCHITECT),
+                    co_pi_model=getattr(args, "co_pi_model", MODEL_CO_PI),
+                    agy_bin=args.agy_bin,
+                    agy_mode=args.agy_mode,
+                    max_rounds=getattr(args, "max_co_pi_rounds", DEFAULT_MAX_CO_PI_ROUNDS),
+                )
             updated_debate = (
                 (prev_debate.rstrip() + "\n\n" if prev_debate else "# 架构师立项质疑与学术争辩记录\n\n")
                 + f"## [架构师质疑 @ {now_iso()}]\n{arch_challenge}\n"
@@ -654,8 +686,6 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                     rev_round += 1
                     watch["phase"] = "CODE_REVIEWING"
                     save_watch_state(task_dir, watch)
-                    s_files = list_clean_script_files(scripts_dir)
-                    total_lines = sum(len(f.read_text(encoding="utf-8-sig").splitlines()) for f in s_files)
                     smoke_context = (
                         read_text_utf8(smoke_file, lossy=True).strip()
                         if smoke_file.is_file()
@@ -684,10 +714,11 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                         else None
                     )
                     use_incremental = bool(inc_pack and inc_pack["use_incremental"])
+                    # 默认使用 medium 审码省额度提速；仅在运行/验收打回重修 (attempt>=2) 或静态审码第 3 轮起 (rev_round>=3) 自动升 high
+                    rev_thinking = "high" if (attempt >= 2 or rev_round >= 3) else "medium"
 
                     if use_incremental:
                         assert inc_pack is not None
-                        rev_thinking = "medium" if inc_pack["changed_lines"] < 80 else "high"
                         rev_instruction = inc_pack["fallback_instruction"]
                         rev_delta: str | None = inc_pack["delta_instruction"]
                         print(
@@ -697,7 +728,6 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
                             flush=True,
                         )
                     else:
-                        rev_thinking = "medium" if (total_lines < 80 and rev_round == 1) else "high"
                         packed_review = pack_files_for_single_turn_review(spec_file, scripts_dir)
                         srv_excerpt = extract_relevant_server_doc(server_doc, packed_review + "\n" + smoke_full_context)
                         rev_instruction = (
