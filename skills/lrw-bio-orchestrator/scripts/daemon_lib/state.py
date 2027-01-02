@@ -58,6 +58,22 @@ def detect_current_conversation_id(explicit: str | None = None) -> str:
         val = str(cand or "").strip()
         if val:
             return val
+    src_meta = os.environ.get("ANTIGRAVITY_SOURCE_METADATA")
+    if src_meta:
+        try:
+            obj = json.loads(src_meta)
+            if isinstance(obj, dict):
+                for k in ("rootConversationId", "conversationId"):
+                    v = str(obj.get(k) or "").strip()
+                    if v:
+                        return v
+                tool_obj = obj.get("tool")
+                if isinstance(tool_obj, dict):
+                    v2 = str(tool_obj.get("conversationId") or "").strip()
+                    if v2:
+                        return v2
+        except Exception:
+            pass
     return ""
 
 

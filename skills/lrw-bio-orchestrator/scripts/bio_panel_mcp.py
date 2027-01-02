@@ -33,8 +33,8 @@ from daemon_lib.panel_data import (
     build_panel_snapshot,
     discover_session_tasks,
     is_task_daemon_alive,
-    resolve_session_conversation_id,
 )
+from daemon_lib.panel_session import resolve_session_and_candidates
 from daemon_lib.panel_extract import run_overview_multi_task_brief
 from daemon_lib.state import (
     calc_scripts_sha256,
@@ -98,7 +98,7 @@ def handle_run_brief(
     td = Path(task_dir_str).expanduser().resolve()
     if not td.is_dir():
         raise RuntimeError(f"任务目录不存在: {td}")
-    register_task_for_panel(td, conversation_id=conversation_id or None)
+    register_task_for_panel(td, conversation_id=None)
     cmd = [sys.executable, "-u", str(DAEMON_RUNNER_PATH), "brief", str(td)]
     if not allow_login:
         cmd.append("--no-login")
@@ -136,7 +136,7 @@ def handle_confirm_code(
     td = Path(task_dir_str).expanduser().resolve()
     if not td.is_dir():
         raise RuntimeError(f"任务目录不存在: {td}")
-    register_task_for_panel(td, conversation_id=conversation_id or None)
+    register_task_for_panel(td, conversation_id=None)
     act = action.strip().lower()
     if act not in ("approve", "revise", "architect_auto"):
         raise RuntimeError(f"不支持的确认动作: {action}")
@@ -313,6 +313,7 @@ def get_mcp_tools_manifest() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "conversation_id": {"type": "string"},
+                    "host_project_id": {"type": "string"},
                     "task_dir": {"type": "string"},
                 },
             },
@@ -433,17 +434,22 @@ class BioPanelMcpServer:
         meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         try:
-            cid = resolve_session_conversation_id(
-                explicit_cid=str(args.get("conversation_id") or "") or None,
+            explicit_cid = str(args.get("conversation_id") or "").strip() or None
+            host_pid = str(args.get("host_project_id") or "").strip() or None
+            cid, cid_confirmed, _ = resolve_session_and_candidates(
+                explicit_cid=explicit_cid,
                 meta=meta,
                 selected_task_dir=str(args.get("task_dir") or "") or None,
+                host_project_id=host_pid,
             )
+            pass_cid = cid if cid_confirmed else None
             if name in ("open_bio_panel", "panel_list_tasks"):
                 snap = build_panel_snapshot(
                     self.data_dir,
                     selected_task_dir=args.get("task_dir"),
-                    conversation_id=cid or None,
+                    conversation_id=pass_cid,
                     meta=meta,
+                    host_project_id=host_pid,
                 )
                 sel = snap.get("selected")
                 txt = (
@@ -456,8 +462,9 @@ class BioPanelMcpServer:
                 snap = build_panel_snapshot(
                     self.data_dir,
                     selected_task_dir=str(args["task_dir"]),
-                    conversation_id=cid or None,
+                    conversation_id=pass_cid,
                     meta=meta,
+                    host_project_id=host_pid,
                 )
                 return {"content": [{"type": "text", "text": "已刷新任务详情"}], "structuredContent": snap}
             if name == "panel_run_brief":
@@ -475,18 +482,18 @@ class BioPanelMcpServer:
                     str(args["action"]),
                     str(args.get("message") or ""),
                     self.data_dir,
-                    conversation_id=cid,
+                    conversation_id=cid if cid_confirmed else "",
                 )
                 return {"content": [{"type": "text", "text": snap.get("notice", "已提交确认结果")}], "structuredContent": snap}
             if name == "panel_set_agent_model":
-                snap = handle_set_agent_model(args, self.data_dir, conversation_id=cid)
+                snap = handle_set_agent_model(args, self.data_dir, conversation_id=cid if cid_confirmed else "")
                 return {"content": [{"type": "text", "text": snap.get("notice", "已更新模型配置")}], "structuredContent": snap}
             if name == "panel_open_html_report":
                 snap = handle_open_html_report(
                     str(args["path"]),
                     str(args.get("task_dir") or ""),
                     self.data_dir,
-                    conversation_id=cid,
+                    conversation_id=cid if cid_confirmed else "",
                 )
                 return {"content": [{"type": "text", "text": snap.get("notice", "已打开汇报文件")}], "structuredContent": snap}
             return {

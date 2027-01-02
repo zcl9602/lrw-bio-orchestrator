@@ -13,7 +13,7 @@ const PASSTHROUGH_SCHEMA = {
 };
 
 const app = new App(
-  { name: "LRW Bio Session Panel", version: "1.3.0" },
+  { name: "LRW Bio Session Panel", version: "1.4.0" },
   {},
   { autoResize: true }
 );
@@ -22,6 +22,9 @@ let state = {
   tab: "arch", // "arch" | "map" | "code" | "status" | "result"
   viewScope: "task", // "task" | "overview"
   conversationId: "",
+  cidConfirmed: false,
+  hostProjectId: "",
+  candidateSessions: [],
   overview: null,
   serverActivity: null,
   tasks: [],
@@ -31,8 +34,8 @@ let state = {
   pipeline: null,
   agentSystem: null,
   inspectedAgentKey: "architect",
+  agentPaneMode: "model", // "model" | "output"
   editScope: "global", // "global" | "task"
-  liveFollow: true,
   busyBrief: false,
   busyConfirm: false,
   busyModelKey: "",
@@ -102,7 +105,7 @@ function uiIcon(kind, size = 14) {
   return `<svg ${base}><circle cx="12" cy="12" r="5" stroke="currentColor" stroke-width="2"/></svg>`;
 }
 
-/* 架构图节点精致双色调矢量图标徽章（38x38 圆角方块，清爽现代不幼稚） */
+/* 架构图节点双色调矢量图标徽章（38x38 圆角方块） */
 function renderArchBadgeSvg(key, x, y, isRunning = false) {
   const palette = {
     architect: { bg: "#EEF2FF", fg: "#4F46E5", acc: "#818CF8" },
@@ -214,8 +217,17 @@ function computeSnapshotDigest(snap) {
   if (!snap || typeof snap !== "object") return "";
   const sel = snap.selected || {};
   const ov = snap.overview || {};
+  const aoKeys = Object.entries(sel.agent_outputs || {}).map(([k, v]) => [
+    k,
+    v.has_output,
+    v.status_badge,
+    (v.files || []).length,
+    (v.sections || []).length,
+  ]);
   return JSON.stringify({
     cid: snap.conversation_id,
+    cidConf: snap.cid_confirmed,
+    cands: (snap.candidate_sessions || []).map((c) => [c.conversation_id, c.running_count, c.task_count]),
     srv: snap.server_activity,
     tasks: (snap.tasks || []).map((t) => [t.task_dir, t.phase, t.bucket, t.attempt, t.waiting_confirm, t.has_results]),
     selDir: sel.task_dir,
@@ -223,6 +235,7 @@ function computeSnapshotDigest(snap) {
     selBriefAt: sel.brief_updated_at,
     selLogLen: (sel.log_tail || "").length,
     selWait: sel.waiting_confirm,
+    aoKeys,
     ovBriefAt: ov.views?.brief_updated_at,
     roster: (snap.agent_system?.roster || []).map((a) => [a.key, a.badge, a.status, a.override_scope]),
     notice: snap.notice || "",
@@ -233,9 +246,33 @@ async function persistSessionBinding(cid) {
   if (!cid) return;
   try {
     if (typeof app.setViewState === "function") {
-      await app.setViewState({ conversation_id: cid });
+      await app.setViewState({ conversation_id: cid, cid_confirmed: true });
     }
   } catch (_e) {}
+}
+
+function extractHostContextHints(ctx) {
+  if (!ctx || typeof ctx !== "object") return;
+  if (ctx.viewState && typeof ctx.viewState === "object") {
+    if (ctx.viewState.conversation_id && ctx.viewState.cid_confirmed) {
+      state.conversationId = String(ctx.viewState.conversation_id);
+      state.cidConfirmed = true;
+    }
+  }
+  for (const k of ["conversationId", "rootConversationId", "com.google.antigravity/conversationId"]) {
+    if (ctx[k] && typeof ctx[k] === "string") {
+      state.conversationId = ctx[k].trim();
+      state.cidConfirmed = true;
+      persistSessionBinding(state.conversationId);
+      break;
+    }
+  }
+  for (const pk of ["projectId", "com.google.antigravity/projectId"]) {
+    if (ctx[pk] && typeof ctx[pk] === "string") {
+      state.hostProjectId = ctx[pk].trim();
+      break;
+    }
+  }
 }
 
 function applySnapshot(snap, preserveScroll = false, fromBackgroundPoll = false) {
@@ -248,7 +285,6 @@ function applySnapshot(snap, preserveScroll = false, fromBackgroundPoll = false)
 
   const newDigest = computeSnapshotDigest(snap);
   if (fromBackgroundPoll && state.initialLoaded && newDigest === state.lastDigest) {
-    // 后台静默轮询数据未发生实质改变时绝不重建 DOM，彻底消除阅读时文字跳回顶部或选中丢失
     return;
   }
   state.lastDigest = newDigest;
@@ -256,11 +292,16 @@ function applySnapshot(snap, preserveScroll = false, fromBackgroundPoll = false)
   state.error = "";
   if (snap.notice) state.notice = String(snap.notice);
 
-  if (snap.conversation_id && !state.conversationId) {
+  if (snap.cid_confirmed && snap.conversation_id) {
     state.conversationId = String(snap.conversation_id);
+    state.cidConfirmed = true;
     persistSessionBinding(state.conversationId);
+  } else if (!state.cidConfirmed) {
+    // 无参自动监听态：不写死 viewState，以便持续动态感知新启动命令，或允许并行多窗口一键锁定会话
+    state.conversationId = String(snap.conversation_id || "");
   }
 
+  state.candidateSessions = Array.isArray(snap.candidate_sessions) ? snap.candidate_sessions : [];
   state.overview = snap.overview || null;
   state.serverActivity = snap.server_activity || null;
   if (Array.isArray(snap.tasks)) state.tasks = snap.tasks;
@@ -288,8 +329,18 @@ function applySnapshot(snap, preserveScroll = false, fromBackgroundPoll = false)
 async function callAppTool(name, args, preserveScroll = false) {
   state.error = "";
   const payload = { ...(args || {}) };
-  if (state.conversationId && !payload.conversation_id) {
+  if (state.cidConfirmed && state.conversationId && !payload.conversation_id) {
     payload.conversation_id = state.conversationId;
+  } else if (
+    !state.cidConfirmed &&
+    state.conversationId &&
+    !payload.conversation_id &&
+    name !== "panel_list_tasks"
+  ) {
+    payload.conversation_id = state.conversationId;
+  }
+  if (state.hostProjectId && name === "panel_list_tasks" && !payload.host_project_id) {
+    payload.host_project_id = state.hostProjectId;
   }
   const res = await app.callServerTool({ name, arguments: payload });
   if (res?.isError) {
@@ -300,6 +351,20 @@ async function callAppTool(name, args, preserveScroll = false) {
     applySnapshot(res.structuredContent, preserveScroll, false);
   }
   return res;
+}
+
+async function bindToCandidateSession(cid) {
+  if (!cid) return;
+  state.conversationId = cid;
+  state.cidConfirmed = true;
+  state.notice = "";
+  await persistSessionBinding(cid);
+  try {
+    await callAppTool("panel_list_tasks", { conversation_id: cid }, false);
+  } catch (e) {
+    state.error = e.message;
+    render(false);
+  }
 }
 
 async function openOverviewTab(targetTab) {
@@ -353,24 +418,13 @@ function getAgentMap() {
   return map;
 }
 
-/* ==================== Tab 1: 架构（对称 2x4 宽通道零碰撞卡片图 + 纯净高亮服务器节点） ==================== */
-function renderSvgEdgeLabel(cx, cy, text, width = 76) {
-  const x = cx - width / 2;
-  const y = cy - 9.5;
-  return `
-    <g class="edge-tag">
-      <rect x="${x}" y="${y}" width="${width}" height="19" rx="9.5" class="edge-tag-bg" />
-      <text x="${cx}" y="${cy + 3.5}" text-anchor="middle" class="edge-tag-txt">${esc(text)}</text>
-    </g>
-  `;
-}
-
+/* ==================== Tab 1: 架构（零连线文字 + 修正箭头方向 + 工程师直连服务器 + 每角色双按钮：模型/产出） ==================== */
 function renderArchitectureCanvas() {
   const amap = getAgentMap();
+  const aoMap = state.selected?.agent_outputs || {};
   const srv = state.serverActivity || { is_running: false };
   const isSrvRunning = Boolean(srv.is_running);
 
-  // 对称 2x4 网格 (viewBox 0 0 640 482)：左列 x=20..256 (w=236)，中间 128px 宽阔连线通道，右列 x=384..620 (w=236)，行间距 44px
   const accentColor = {
     architect: "#4F46E5",
     co_pi: "#DC2626",
@@ -381,51 +435,45 @@ function renderArchitectureCanvas() {
     visual_designer: "#DB2777",
   };
 
+  // 对称 2x4 网格 (viewBox 0 0 640 496)：左列 x=18..262 (w=244)，右列 x=378..622 (w=244)，中间 116px 纯净正交连线通道
   const agentLayout = [
-    { key: "architect", x: 20, y: 16, w: 236, h: 80 },
-    { key: "co_pi", x: 384, y: 16, w: 236, h: 80 },
-    { key: "engineer", x: 20, y: 140, w: 236, h: 80 },
-    { key: "code_reviewer", x: 384, y: 140, w: 236, h: 80 },
-    { key: "briefer", x: 384, y: 264, w: 236, h: 80 },
-    { key: "result_auditor", x: 20, y: 386, w: 236, h: 80 },
-    { key: "visual_designer", x: 384, y: 386, w: 236, h: 80 },
+    { key: "architect", x: 18, y: 14, w: 244, h: 88 },
+    { key: "co_pi", x: 378, y: 14, w: 244, h: 88 },
+    { key: "engineer", x: 18, y: 140, w: 244, h: 88 },
+    { key: "code_reviewer", x: 378, y: 140, w: 244, h: 88 },
+    { key: "briefer", x: 378, y: 266, w: 244, h: 88 },
+    { key: "result_auditor", x: 18, y: 392, w: 244, h: 88 },
+    { key: "visual_designer", x: 378, y: 392, w: 244, h: 88 },
   ];
-  const srvBox = { x: 20, y: 264, w: 236, h: 80 };
+  const srvBox = { x: 18, y: 266, w: 244, h: 88 };
 
   const edgeCls = (active, dashed = false) =>
     `edge ${dashed ? "edge-dash" : ""} ${active ? "edge-active" : ""}`.trim();
 
+  // 纯净正交箭头（无任何短文字标签）：
+  // 1. 架构师 <-> 红队 Co-PI
+  // 2. 架构师 <-> 生信工程师
+  // 3. 生信工程师 <-> 代码审核员
+  // 4. 代码审核通过后由【生信工程师】直接垂直提交至【计算服务器】(M 140 228 L 140 266)
+  // 5. 【轻量结果总结员】主动指向【计算服务器】探查 (M 378 310 L 262 310，箭头向左指入服务器)
+  // 6. 计算服务器 -> 结果审核与归档员 -> CNS 顶刊美工
   const edgesSvg = `
-    <!-- Row 1: 总架构师 <-> 红队 Co-PI -->
-    <path d="M 256 48 L 384 48" class="${edgeCls(amap.architect?.status === "working")}" marker-end="url(#arr)" />
-    <path d="M 384 65 L 256 65" class="${edgeCls(amap.co_pi?.status === "working", true)}" marker-end="url(#arr-soft)" />
-    ${renderSvgEdgeLabel(320, 56, "红队互审 ≤3轮", 94)}
+    <path d="M 262 50 L 378 50" class="${edgeCls(amap.architect?.status === "working")}" marker-end="url(#arr)" />
+    <path d="M 378 66 L 262 66" class="${edgeCls(amap.co_pi?.status === "working", true)}" marker-end="url(#arr-soft)" />
 
-    <!-- Row 1 -> Row 2 Left: 总架构师 <-> 生信工程师 -->
-    <path d="M 118 96 L 118 140" class="${edgeCls(amap.engineer?.status === "working")}" marker-end="url(#arr)" />
-    <path d="M 158 140 L 158 96" class="edge edge-dash" marker-end="url(#arr-soft)" />
-    ${renderSvgEdgeLabel(138, 118, "蓝图 / 10m代审", 104)}
+    <path d="M 130 102 L 130 140" class="${edgeCls(amap.engineer?.status === "working")}" marker-end="url(#arr)" />
+    <path d="M 150 140 L 150 102" class="edge edge-dash" marker-end="url(#arr-soft)" />
 
-    <!-- Row 2: 生信工程师 <-> 代码审核员 -->
-    <path d="M 256 172 L 384 172" class="${edgeCls(amap.code_reviewer?.status === "working")}" marker-end="url(#arr)" />
-    <path d="M 384 189 L 256 189" class="edge edge-dash" marker-end="url(#arr-soft)" />
-    ${renderSvgEdgeLabel(320, 180, "审码验真 / 纠错", 102)}
+    <path d="M 262 176 L 378 176" class="${edgeCls(amap.code_reviewer?.status === "working")}" marker-end="url(#arr)" />
+    <path d="M 378 192 L 262 192" class="edge edge-dash" marker-end="url(#arr-soft)" />
 
-    <!-- Row 2 Right -> Row 3 Left: 代码审核员 -> 计算服务器 -->
-    <path d="M 502 220 C 502 243, 138 241, 138 264" class="${edgeCls(isSrvRunning)}" marker-end="url(#arr)" />
-    ${renderSvgEdgeLabel(320, 242, "锁 SHA256 提交", 100)}
+    <path d="M 140 228 L 140 266" class="${edgeCls(isSrvRunning)}" marker-end="url(#arr)" />
 
-    <!-- Row 3: 计算服务器 -> 轻量总结员 -->
-    <path d="M 256 304 L 384 304" class="${edgeCls(state.busyBrief, true)}" marker-end="url(#arr-soft)" />
-    ${renderSvgEdgeLabel(320, 304, "实时探查总结", 88)}
+    <path d="M 378 310 L 262 310" class="${edgeCls(state.busyBrief, true)}" marker-end="url(#arr-soft)" />
 
-    <!-- Row 3 Left -> Row 4 Left: 计算服务器 -> 结果归档员 -->
-    <path d="M 138 344 L 138 386" class="${edgeCls(amap.result_auditor?.status === "working")}" marker-end="url(#arr)" />
-    ${renderSvgEdgeLabel(138, 365, "探针与溯源终审", 102)}
+    <path d="M 140 354 L 140 392" class="${edgeCls(amap.result_auditor?.status === "working")}" marker-end="url(#arr)" />
 
-    <!-- Row 4: 结果归档员 -> CNS 顶刊美工 -->
-    <path d="M 256 426 L 384 426" class="${edgeCls(amap.visual_designer?.status === "working")}" marker-end="url(#arr)" />
-    ${renderSvgEdgeLabel(320, 426, "多方案出图", 78)}
+    <path d="M 262 436 L 378 436" class="${edgeCls(amap.visual_designer?.status === "working")}" marker-end="url(#arr)" />
   `;
 
   const agentCardsSvg = agentLayout
@@ -438,46 +486,61 @@ function renderArchitectureCanvas() {
         status: "idle",
         override_scope: "default",
       };
+      const ao = aoMap[n.key] || { has_output: false, pill_label: "产出" };
       const isSel = state.inspectedAgentKey === n.key;
+      const isModelSel = isSel && state.agentPaneMode === "model";
+      const isOutSel = isSel && state.agentPaneMode === "output";
       const isCustom = a.override_scope !== "default";
       const isWork = a.status === "working";
       const acc = accentColor[n.key] || "#4F46E5";
+      const modelTxt = `${a.badge}${isCustom ? " ★" : ""}`;
+      const outTxt = ao.has_output ? "产出 ✓" : "产出";
+
       return `
-        <g class="arch-node ${isSel ? "arch-sel" : ""} ${isWork ? "arch-work" : ""}" data-agent-node="${esc(n.key)}" tabindex="0" role="button" aria-label="${esc(a.cn_name)}">
+        <g class="arch-node ${isSel ? "arch-sel" : ""} ${isWork ? "arch-work" : ""}" data-agent-node="${esc(n.key)}">
           <rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="12" class="arch-card" filter="url(#card-elev)" />
           <rect x="${n.x + 1}" y="${n.y + 12}" width="4" height="${n.h - 24}" rx="2" fill="${acc}" />
-          ${renderArchBadgeSvg(n.key, n.x + 15, n.y + 21, false)}
-          <text x="${n.x + 64}" y="${n.y + 32}" class="arch-title">${esc(a.cn_name)}</text>
-          <rect x="${n.x + 63}" y="${n.y + 43}" width="${n.w - 78}" height="22" rx="6" class="arch-pill ${isCustom ? "arch-pill-custom" : ""}" />
-          <text x="${n.x + 72}" y="${n.y + 58}" class="arch-badge">${esc(a.badge)}${isCustom ? " ★" : ""}</text>
+          ${renderArchBadgeSvg(n.key, n.x + 14, n.y + 24, false)}
+          <text x="${n.x + 63}" y="${n.y + 34}" class="arch-title">${esc(a.cn_name)}</text>
+
+          <!-- 按钮 1：模型控制 -->
+          <g class="arch-btn-grp" data-agent-btn="${esc(n.key)}" data-agent-pane="model" tabindex="0" role="button" aria-label="${esc(a.cn_name)} 模型控制">
+            <rect x="${n.x + 62}" y="${n.y + 47}" width="108" height="25" rx="6.5" class="arch-pill ${isCustom ? "arch-pill-custom" : ""} ${isModelSel ? "arch-pill-active" : ""}" />
+            <text x="${n.x + 116}" y="${n.y + 63.5}" text-anchor="middle" class="arch-badge ${isModelSel ? "arch-badge-active" : ""}">${esc(modelTxt)}</text>
+          </g>
+
+          <!-- 按钮 2：该角色输出文件/内容 -->
+          <g class="arch-btn-grp" data-agent-btn="${esc(n.key)}" data-agent-pane="output" tabindex="0" role="button" aria-label="${esc(a.cn_name)} 查看产出">
+            <rect x="${n.x + 175}" y="${n.y + 47}" width="55" height="25" rx="6.5" class="arch-pill ${ao.has_output ? "arch-pill-ready" : ""} ${isOutSel ? "arch-pill-active" : ""}" />
+            <text x="${n.x + 202.5}" y="${n.y + 63.5}" text-anchor="middle" class="arch-badge-out ${ao.has_output ? "arch-badge-out-ready" : ""} ${isOutSel ? "arch-badge-active" : ""}">${esc(outTxt)}</text>
+          </g>
         </g>
       `;
     })
     .join("\n");
 
-  // 计算服务器节点：运行期清爽高亮，绝不展示具体任务名和作业 ID
   const serverCardSvg = `
-    <g class="arch-node arch-srv ${isSrvRunning ? "arch-srv-on" : ""}" id="svg-server-node" tabindex="0" role="button" aria-label="计算服务器（点击跳转查看运行状态）">
+    <g class="arch-node arch-srv ${isSrvRunning ? "arch-srv-on" : ""}" id="svg-server-node" tabindex="0" role="button" aria-label="计算服务器（点击查看运行状态）">
       <rect x="${srvBox.x}" y="${srvBox.y}" width="${srvBox.w}" height="${srvBox.h}" rx="12" class="arch-card ${isSrvRunning ? "arch-card-run" : ""}" filter="${isSrvRunning ? "url(#srv-glow)" : "url(#card-elev)"}" />
       <rect x="${srvBox.x + 1}" y="${srvBox.y + 12}" width="4" height="${srvBox.h - 24}" rx="2" fill="${isSrvRunning ? "#10B981" : "#64748B"}" />
-      ${renderArchBadgeSvg("server", srvBox.x + 15, srvBox.y + 21, isSrvRunning)}
-      <text x="${srvBox.x + 64}" y="${srvBox.y + 32}" class="arch-title">计算服务器</text>
-      <rect x="${srvBox.x + 63}" y="${srvBox.y + 43}" width="${srvBox.w - 78}" height="22" rx="6" class="arch-pill ${isSrvRunning ? "arch-pill-run" : ""}" />
-      <text x="${srvBox.x + 72}" y="${srvBox.y + 58}" class="arch-badge ${isSrvRunning ? "arch-badge-run" : ""}">${isSrvRunning ? "正在运行 · 点击查看 ↗" : "待命 · 点击查看状态"}</text>
+      ${renderArchBadgeSvg("server", srvBox.x + 14, srvBox.y + 24, isSrvRunning)}
+      <text x="${srvBox.x + 63}" y="${srvBox.y + 34}" class="arch-title">计算服务器</text>
+      <rect x="${srvBox.x + 62}" y="${srvBox.y + 47}" width="${srvBox.w - 76}" height="25" rx="6.5" class="arch-pill ${isSrvRunning ? "arch-pill-run" : ""}" />
+      <text x="${srvBox.x + 72}" y="${srvBox.y + 63.5}" class="arch-badge ${isSrvRunning ? "arch-badge-run" : ""}">${isSrvRunning ? "正在运行 · 点击查看 ↗" : "待命 · 点击查看状态"}</text>
     </g>
   `;
 
   return `
     <div class="topo-wrap">
       <div class="topo-bar">
-        <span class="muted-xs">点击任意角色调整模型与思考强度；服务器高亮时点击直达运行状态</span>
+        <span class="muted-xs">每个角色均可点选「模型」调整底座与思考强度，或点选「产出」查看其生成的规格书、命令与审核意见</span>
         ${
           (state.agentSystem?.roster || []).some((a) => a.override_scope !== "default")
             ? `<button type="button" id="btn-reset-all-agents" class="btn-xs">恢复推荐默认</button>`
             : ""
         }
       </div>
-      <svg class="topo-svg" viewBox="0 0 640 482" preserveAspectRatio="xMidYMid meet" role="img" aria-label="多 Agent 协作架构图">
+      <svg class="topo-svg" viewBox="0 0 640 496" preserveAspectRatio="xMidYMid meet" role="img" aria-label="多 Agent 协作架构图">
         <defs>
           <filter id="card-elev" x="-6%" y="-6%" width="112%" height="118%">
             <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0f172a" flood-opacity="0.07" />
@@ -485,10 +548,10 @@ function renderArchitectureCanvas() {
           <filter id="srv-glow" x="-12%" y="-12%" width="124%" height="128%">
             <feDropShadow dx="0" dy="0" stdDeviation="5" flood-color="#10b981" flood-opacity="0.32" />
           </filter>
-          <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
             <path d="M 1 2 L 9 5 L 1 8 z" class="arr-fill" />
           </marker>
-          <marker id="arr-soft" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+          <marker id="arr-soft" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
             <path d="M 1 2 L 9 5 L 1 8 z" class="arr-muted" />
           </marker>
         </defs>
@@ -500,8 +563,133 @@ function renderArchitectureCanvas() {
   `;
 }
 
+function renderCustomScriptBlocksHtml(customScripts) {
+  return (customScripts || [])
+    .map(
+      (cs) => `
+      <div class="cscript-card">
+        <div class="cscript-head">
+          <button type="button" class="file-pill" data-uri="${esc(cs.uri)}" data-path="${esc(cs.path)}">${uiIcon("code", 12)} ${esc(cs.label)}</button>
+          <span class="muted-xs">${cs.lines} 行${cs.sha ? ` · <code>${esc(cs.sha)}</code>` : ""}</span>
+        </div>
+        <div class="cscript-row"><strong>主要目的：</strong>${formatInlineMd(cs.purpose)}</div>
+        ${
+          (cs.io_hints || []).length || (cs.params || []).length
+            ? `<div class="cscript-row"><strong>输入输出与关键参数：</strong>${[...(cs.io_hints || []), ...(cs.params || [])]
+                .map((x) => `<code class="ic">${esc(x)}</code>`)
+                .join(" ")}</div>`
+            : ""
+        }
+        ${
+          (cs.logic_points || []).length
+            ? `<div class="cscript-row"><strong>功能实现原理与逻辑：</strong>` +
+              `<div class="cscript-logic">${cs.logic_points.map((lp) => `<div class="li"><span class="dot">•</span><span>${formatInlineMd(lp)}</span></div>`).join("")}</div></div>`
+            : ""
+        }
+      </div>`
+    )
+    .join("");
+}
+
+function renderAgentOutputPane(agent) {
+  const sel = state.selected;
+  if (!sel) {
+    return `<p class="muted" style="margin-top:8px;">当前会话暂无已落盘的任务产出。</p>`;
+  }
+  const ao = (sel.agent_outputs || {})[agent.key] || {
+    has_output: false,
+    status_badge: "暂无产出",
+    files: [],
+    sections: [],
+  };
+
+  const taskSelectorBar =
+    state.tasks.length > 1
+      ? `<div class="ins-task-bar">
+          <span class="muted-xs">查看任务：</span>
+          ${state.tasks
+            .map(
+              (t) =>
+                `<button type="button" class="task-mini-pill ${t.task_dir === sel.task_dir ? "task-mini-on" : ""}" data-ins-task="${esc(t.task_dir)}">${esc(t.name)}</button>`
+            )
+            .join("")}
+        </div>`
+      : "";
+
+  const filePills = (ao.files || [])
+    .map(
+      (f) =>
+        `<button type="button" class="file-pill" data-uri="${esc(f.uri)}" data-path="${esc(f.path)}">${esc(f.label)}</button>`
+    )
+    .join("");
+
+  const briefInputRow = ao.show_brief_controls
+    ? `<div class="row-gap" style="margin:8px 0;">
+        <input id="inp-brief-q" class="inp" type="text" placeholder="输入想了解的运行进展或指标，按回车直接刷新..." />
+        <button type="button" id="btn-brief" class="btn btn-primary" ${state.busyBrief ? "disabled" : ""}>
+          ${state.busyBrief ? "探查总结中..." : "刷新"}
+        </button>
+      </div>`
+    : "";
+
+  const sectionsHtml = (ao.sections || [])
+    .map((sec, idx) => {
+      if (sec.kind === "code") {
+        return `
+          <div class="subsec-lbl">${esc(sec.title)}</div>
+          <pre class="cb" data-scroll-key="ao-${esc(agent.key)}-${idx}">${esc(sec.content || "")}</pre>
+        `;
+      }
+      if (sec.kind === "custom_scripts") {
+        return `
+          <div class="subsec-lbl">${esc(sec.title)}</div>
+          <div class="cscript-list">${renderCustomScriptBlocksHtml(sec.items || [])}</div>
+        `;
+      }
+      if (sec.kind === "html_reports") {
+        return renderHtmlReportSection(sec.items || []);
+      }
+      if (sec.kind === "figures") {
+        const previewFigs = (sec.items || []).filter((f) => f.preview_data_uri);
+        if (!previewFigs.length) return "";
+        return `
+          <div class="subsec-lbl">${esc(sec.title)}</div>
+          <div class="fig-preview-grid">
+            ${previewFigs
+              .map(
+                (f) => `
+                <figure class="fig-white-frame">
+                  <img src="${f.preview_data_uri}" alt="${esc(f.label)}" />
+                  <figcaption>${esc(f.label)}</figcaption>
+                </figure>`
+              )
+              .join("")}
+          </div>
+        `;
+      }
+      return `
+        <div class="subsec-lbl">${esc(sec.title)}</div>
+        <div class="md-box md-box-tall" data-scroll-key="ao-${esc(agent.key)}-${idx}">${renderMarkdownLite(sec.content || "")}</div>
+      `;
+    })
+    .join("");
+
+  return `
+    ${taskSelectorBar}
+    ${filePills ? `<div class="files-wrap" style="margin:8px 0;">${filePills}</div>` : ""}
+    ${briefInputRow}
+    ${
+      sectionsHtml ||
+      (!filePills
+        ? `<p class="muted" style="margin-top:8px;">当前阶段该角色尚未生成产出文件（状态：${esc(ao.status_badge)}）。</p>`
+        : "")
+    }
+  `;
+}
+
 function renderAgentInspector(agent) {
   if (!agent) return "";
+  const ao = (state.selected?.agent_outputs || {})[agent.key] || { has_output: false, status_badge: "待产出" };
   const catalog = state.agentSystem?.catalog || [];
   const allTiers = state.agentSystem?.tiers || [];
   const curCat = catalog.find((c) => c.id === agent.model) || catalog[0];
@@ -538,6 +726,32 @@ function renderAgentInspector(agent) {
       ? "全局自定义"
       : "推荐异构默认";
 
+  const modelBody = `
+    <p class="ins-duty">${esc(agent.duty)}</p>
+    <div class="picker-grid">
+      <div class="picker-row">
+        <span class="picker-lbl">生效范围</span>
+        <div class="seg-group">
+          <button type="button" class="seg-btn ${state.editScope === "global" ? "seg-on" : ""}" data-set-scope="global">全局默认</button>
+          <button type="button" class="seg-btn ${state.editScope === "task" ? "seg-on" : ""}" data-set-scope="task" ${!state.selected ? "disabled" : ""}>仅当前任务</button>
+        </div>
+      </div>
+      <div class="picker-row">
+        <span class="picker-lbl">模型底座</span>
+        <div class="seg-group">${modelButtons}</div>
+      </div>
+      <div class="picker-row">
+        <span class="picker-lbl">思考强度</span>
+        <div class="seg-group">${tierButtons}</div>
+      </div>
+    </div>
+    ${
+      agent.override_scope !== "default"
+        ? `<div style="margin-top:8px;"><button type="button" class="btn-xs" id="btn-reset-agent" data-agent="${esc(agent.key)}" ${isBusy ? "disabled" : ""}>恢复默认 (${esc(agent.default_model)}·${esc(agent.default_thinking)})</button></div>`
+        : ""
+    }
+  `;
+
   return `
     <section class="card inspector-card">
       <div class="ins-head">
@@ -545,34 +759,18 @@ function renderAgentInspector(agent) {
           <div class="ins-title-row">
             <span class="ins-cn">${esc(agent.cn_name)}</span>
             <code class="ic">${esc(agent.title)}</code>
-            <span class="scope-tag scope-${esc(agent.override_scope)}">${esc(scopeLabel)}</span>
+            <span class="scope-tag scope-${esc(agent.override_scope)}">${
+              state.agentPaneMode === "model" ? esc(scopeLabel) : esc(ao.status_badge)
+            }</span>
           </div>
-          <div class="muted-xs">生效模型: <code>${esc(agent.resolved_cli_model)}</code></div>
+          <div class="muted-xs">当前模型: <code>${esc(agent.resolved_cli_model)}</code></div>
         </div>
-        ${
-          agent.override_scope !== "default"
-            ? `<button type="button" class="btn-xs" id="btn-reset-agent" data-agent="${esc(agent.key)}" ${isBusy ? "disabled" : ""}>恢复默认 (${esc(agent.default_model)}·${esc(agent.default_thinking)})</button>`
-            : ""
-        }
-      </div>
-      <p class="ins-duty">${esc(agent.duty)}</p>
-      <div class="picker-grid">
-        <div class="picker-row">
-          <span class="picker-lbl">生效范围</span>
-          <div class="seg-group">
-            <button type="button" class="seg-btn ${state.editScope === "global" ? "seg-on" : ""}" data-set-scope="global">全局默认</button>
-            <button type="button" class="seg-btn ${state.editScope === "task" ? "seg-on" : ""}" data-set-scope="task" ${!state.selected ? "disabled" : ""}>仅当前任务</button>
-          </div>
-        </div>
-        <div class="picker-row">
-          <span class="picker-lbl">模型底座</span>
-          <div class="seg-group">${modelButtons}</div>
-        </div>
-        <div class="picker-row">
-          <span class="picker-lbl">思考强度</span>
-          <div class="seg-group">${tierButtons}</div>
+        <div class="seg-group">
+          <button type="button" class="seg-btn ${state.agentPaneMode === "model" ? "seg-on" : ""}" data-set-agent-pane="model">模型控制</button>
+          <button type="button" class="seg-btn ${state.agentPaneMode === "output" ? "seg-on" : ""}" data-set-agent-pane="output">角色产出${ao.has_output ? " ✓" : ""}</button>
         </div>
       </div>
+      ${state.agentPaneMode === "model" ? modelBody : renderAgentOutputPane(agent)}
     </section>
   `;
 }
@@ -586,7 +784,7 @@ function renderMasterDetailMapTab() {
     return `
       <section class="card empty-card">
         <div class="ins-cn">正在监听当前会话的分析任务</div>
-        <p class="muted">本面板仅主动探测并展示<strong>当前会话内</strong>的任务。开始立项或执行后将在此呈现总-分全局地图。</p>
+        <p class="muted">本面板自动探测并隔离展示<strong>当前会话内</strong>的任务。启动立项或执行命令后将自动在此呈现总-分全局地图。</p>
       </section>
     `;
   }
@@ -635,7 +833,6 @@ function renderMasterDetailMapTab() {
     </section>
   `;
 
-  // 按四态分组展示（后端已按 正在运行 -> 未启动 -> 已完成 -> 错误 严格排序）
   const subCards = state.tasks
     .map((t) => {
       const bmeta = bucketMeta(t.bucket);
@@ -691,7 +888,6 @@ function renderMasterDetailMapTab() {
   `;
 }
 
-/* 详情页顶部极简一行目标定位栏（删除全部冗余任务切换胶囊墙） */
 function renderTargetHeaderBar() {
   if (state.viewScope === "overview") {
     const ov = state.overview || {};
@@ -754,40 +950,13 @@ function renderConfirmGateBanner() {
   `;
 }
 
-/* 单个任务的「有效代表性命令 + 自写脚本目的/参数/原理」卡片渲染（供单任务与总览共用） */
 function renderSingleCodeDigestCard(cv, scrollKeyPrefix) {
   const effCmds = cv.effective_commands || [];
-  const customScripts = cv.custom_scripts || [];
+  const customBlocks = renderCustomScriptBlocksHtml(cv.custom_scripts || []);
   const allPills = (cv.all_scripts || [])
     .map(
       (s) =>
         `<button type="button" class="file-pill" data-uri="${esc(s.uri)}" data-path="${esc(s.path)}">${uiIcon("code", 12)} ${esc(s.label)} (${s.lines}行)</button>`
-    )
-    .join("");
-
-  const customBlocks = customScripts
-    .map(
-      (cs) => `
-      <div class="cscript-card">
-        <div class="cscript-head">
-          <button type="button" class="file-pill" data-uri="${esc(cs.uri)}" data-path="${esc(cs.path)}">${uiIcon("code", 12)} ${esc(cs.label)}</button>
-          <span class="muted-xs">${cs.lines} 行${cs.sha ? ` · <code>${esc(cs.sha)}</code>` : ""}</span>
-        </div>
-        <div class="cscript-row"><strong>主要目的：</strong>${formatInlineMd(cs.purpose)}</div>
-        ${
-          (cs.io_hints || []).length || (cs.params || []).length
-            ? `<div class="cscript-row"><strong>输入输出与关键参数：</strong>${[...(cs.io_hints || []), ...(cs.params || [])]
-                .map((x) => `<code class="ic">${esc(x)}</code>`)
-                .join(" ")}</div>`
-            : ""
-        }
-        ${
-          (cs.logic_points || []).length
-            ? `<div class="cscript-row"><strong>功能实现原理与逻辑：</strong>` +
-              `<div class="cscript-logic">${cs.logic_points.map((lp) => `<div class="li"><span class="dot">•</span><span>${formatInlineMd(lp)}</span></div>`).join("")}</div></div>`
-            : ""
-        }
-      </div>`
     )
     .join("");
 
@@ -860,7 +1029,7 @@ function renderCodeViewTab() {
   `;
 }
 
-/* ==================== Tab 4: 任务状态（简洁“状态总结” + 回车立即刷新 + 远程实时探查 + 防跳顶） ==================== */
+/* ==================== Tab 4: 任务状态 ==================== */
 function renderBriefCard(briefText, briefUpdatedAt, scrollKey) {
   const briefAgent = (state.agentSystem?.roster || []).find((a) => a.key === "briefer");
   const briefBadge = briefAgent ? briefAgent.badge : "Helium · Low";
@@ -870,7 +1039,7 @@ function renderBriefCard(briefText, briefUpdatedAt, scrollKey) {
         <div class="ins-title-row">
           ${uiIcon("status", 16)}
           <span class="ins-cn">状态总结</span>
-          <button type="button" class="pill-link" data-jump-agent="briefer" title="点击调整总结员模型">${esc(briefBadge)}</button>
+          <button type="button" class="pill-link" data-jump-agent="briefer" title="点击查看总结员设置">${esc(briefBadge)}</button>
         </div>
         ${briefUpdatedAt ? `<span class="muted-xs">${esc(briefUpdatedAt)}</span>` : ""}
       </div>
@@ -968,7 +1137,7 @@ function renderTaskStatusTab() {
   `;
 }
 
-/* ==================== Tab 5: 结果查看（支持总览与单任务 + present-html 演示稿） ==================== */
+/* ==================== Tab 5: 结果查看 ==================== */
 function renderHtmlReportSection(htmlFiles) {
   if (!htmlFiles || !htmlFiles.length) return "";
   return `
@@ -1111,11 +1280,26 @@ function renderResultViewTab() {
   `;
 }
 
+function renderMultiSessionPinBar() {
+  if (state.cidConfirmed || state.candidateSessions.length <= 1) return "";
+  return `
+    <div class="session-bind-bar">
+      <span class="muted-xs">检测到多个并行生信会话，点击锁定本窗口：</span>
+      ${state.candidateSessions
+        .map((c) => {
+          const on = c.conversation_id === state.conversationId ? "session-bind-on" : "";
+          const runTag = c.running_count > 0 ? ` · 运行中×${c.running_count}` : ` · ${c.task_count}项`;
+          return `<button type="button" class="session-bind-pill ${on}" data-pin-cid="${esc(c.conversation_id)}">${esc(c.title)}${esc(runTag)}</button>`;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
 function render(preserveScroll = false) {
   const root = document.getElementById("app");
   if (!root) return;
 
-  // 保存窗口滚动位置、所有内部滚动容器 scrollTop 以及输入框未提交草稿，彻底杜绝文字自动跳回开头
   const prevWinY = preserveScroll ? window.scrollY : 0;
   const savedScrollMap = {};
   if (preserveScroll) {
@@ -1161,16 +1345,12 @@ function render(preserveScroll = false) {
           <span class="muted-xs">(${state.tasks.length} 项)</span>
         </div>
         <div class="hdr-right">
-          ${
-            srv.is_running
-              ? `<button type="button" class="srv-top-pill" id="btn-top-server" title="点击查看服务器运行状态">${uiIcon("server", 12)} 运行中</button>`
-              : ""
-          }
-          <button type="button" id="btn-live" class="live-btn ${state.liveFollow ? "live-on" : ""}" title="自动同步当前会话状态">
+          <span class="live-indicator" aria-hidden="true">
             <span class="live-dot"></span>Live
-          </button>
+          </span>
         </div>
       </div>
+      ${renderMultiSessionPinBar()}
       ${state.notice ? `<div class="banner banner-ok">${esc(state.notice)}</div>` : ""}
       ${state.error ? `<div class="banner banner-err">${esc(state.error)}</div>` : ""}
       <nav class="tabs" role="tablist">
@@ -1256,7 +1436,7 @@ function jumpFromServerNode() {
 async function triggerBriefRefresh() {
   const qEl = document.getElementById("inp-brief-q");
   const q = qEl ? qEl.value.trim() : "";
-  const isOv = state.viewScope === "overview";
+  const isOv = state.tab === "status" && state.viewScope === "overview";
   if (!isOv && !state.selected) return;
   state.busyBrief = true;
   state.notice = "";
@@ -1317,6 +1497,10 @@ function bindEvents() {
     };
   });
 
+  document.querySelectorAll("[data-pin-cid]").forEach((btn) => {
+    btn.onclick = () => bindToCandidateSession(btn.getAttribute("data-pin-cid"));
+  });
+
   const svgSrv = document.getElementById("svg-server-node");
   if (svgSrv) {
     svgSrv.onclick = jumpFromServerNode;
@@ -1328,9 +1512,6 @@ function bindEvents() {
     };
   }
 
-  const topSrv = document.getElementById("btn-top-server");
-  if (topSrv) topSrv.onclick = jumpFromServerNode;
-
   document.querySelectorAll("[data-overview-jump]").forEach((btn) => {
     btn.onclick = () => openOverviewTab(btn.getAttribute("data-overview-jump"));
   });
@@ -1339,24 +1520,59 @@ function bindEvents() {
     el.onclick = () => {
       state.userPickedAgent = true;
       state.inspectedAgentKey = el.getAttribute("data-jump-agent");
+      state.agentPaneMode = "model";
       state.tab = "arch";
       render(false);
     };
   });
 
+  // 架构图卡片上的双按钮：模型控制 vs 查看产出
+  document.querySelectorAll("[data-agent-btn]").forEach((el) => {
+    const pickBtn = (ev) => {
+      ev.stopPropagation();
+      const k = el.getAttribute("data-agent-btn");
+      const pane = el.getAttribute("data-agent-pane") || "model";
+      if (!k) return;
+      state.userPickedAgent = true;
+      state.inspectedAgentKey = k;
+      state.agentPaneMode = pane;
+      render(true);
+    };
+    el.onclick = pickBtn;
+    el.onkeydown = (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        pickBtn(ev);
+      }
+    };
+  });
+
   document.querySelectorAll("[data-agent-node]").forEach((el) => {
-    const pick = () => {
+    el.onclick = () => {
       const k = el.getAttribute("data-agent-node");
       if (!k) return;
       state.userPickedAgent = true;
       state.inspectedAgentKey = k;
       render(true);
     };
-    el.onclick = pick;
-    el.onkeydown = (ev) => {
-      if (ev.key === "Enter" || ev.key === " ") {
-        ev.preventDefault();
-        pick();
+  });
+
+  document.querySelectorAll("[data-set-agent-pane]").forEach((btn) => {
+    btn.onclick = () => {
+      state.agentPaneMode = btn.getAttribute("data-set-agent-pane") || "model";
+      render(true);
+    };
+  });
+
+  document.querySelectorAll("[data-ins-task]").forEach((btn) => {
+    btn.onclick = async () => {
+      const td = btn.getAttribute("data-ins-task");
+      if (!td || state.selected?.task_dir === td) return;
+      try {
+        await callAppTool("panel_get_task", { task_dir: td }, true);
+      } catch (e) {
+        state.error = e.message;
+        render(true);
       }
     };
   });
@@ -1444,20 +1660,6 @@ function bindEvents() {
     btnResetAll.onclick = () => updateAgentModelConfig("all", "", "", true);
   }
 
-  const btnLive = document.getElementById("btn-live");
-  if (btnLive) {
-    btnLive.onclick = async () => {
-      state.liveFollow = !state.liveFollow;
-      render(true);
-      if (state.liveFollow) {
-        try {
-          const td = state.selected?.task_dir;
-          await callAppTool(td ? "panel_get_task" : "panel_list_tasks", td ? { task_dir: td } : {}, true);
-        } catch (_e) {}
-      }
-    };
-  }
-
   document.querySelectorAll("[data-uri]").forEach((btn) => {
     btn.onclick = () => openFileInPane(btn.getAttribute("data-uri"), btn.getAttribute("data-path"));
   });
@@ -1530,9 +1732,9 @@ setInterval(() => {
   });
 }, 1000);
 
-// 4s zero-token quiet Live sync (skips DOM rebuild if snapshot unchanged or user is typing/selecting text)
+// 4s zero-token always-on Live sync (skips DOM rebuild if snapshot unchanged or user is typing/selecting text)
 setInterval(async () => {
-  if (!state.liveFollow || !state.initialLoaded || state.busyBrief || state.busyConfirm || state.busyModelKey) return;
+  if (!state.initialLoaded || state.busyBrief || state.busyConfirm || state.busyModelKey) return;
   const activeTag = document.activeElement?.tagName;
   if (activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT") return;
   const selText = typeof window.getSelection === "function" ? String(window.getSelection() || "") : "";
@@ -1541,10 +1743,17 @@ setInterval(async () => {
   try {
     const td = state.selected?.task_dir;
     const args = {};
-    if (state.conversationId) args.conversation_id = state.conversationId;
-    if (td) args.task_dir = td;
+    if (state.cidConfirmed && state.conversationId) {
+      args.conversation_id = state.conversationId;
+    } else if (state.hostProjectId) {
+      args.host_project_id = state.hostProjectId;
+    }
+    if (td) {
+      args.task_dir = td;
+    }
+    const toolName = td && state.cidConfirmed ? "panel_get_task" : "panel_list_tasks";
     const res = await app.callServerTool({
-      name: td ? "panel_get_task" : "panel_list_tasks",
+      name: toolName,
       arguments: args,
     });
     if (res?.structuredContent && !res.isError) {
@@ -1557,6 +1766,7 @@ app.addEventListener("toolinput", (params) => {
   const argCid = params?.arguments?.conversation_id;
   if (argCid) {
     state.conversationId = String(argCid);
+    state.cidConfirmed = true;
     persistSessionBinding(state.conversationId);
   }
   render(true);
@@ -1567,6 +1777,7 @@ app.addEventListener("toolresult", (result) => {
 app.addEventListener("hostcontextchanged", (ctx) => {
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  extractHostContextHints(ctx);
 });
 
 (async () => {
@@ -1576,16 +1787,14 @@ app.addEventListener("hostcontextchanged", (ctx) => {
     const ctx = app.getHostContext();
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-    if (ctx?.viewState && typeof ctx.viewState === "object" && ctx.viewState.conversation_id) {
-      state.conversationId = String(ctx.viewState.conversation_id);
-    }
+    extractHostContextHints(ctx);
     setTimeout(async () => {
-      if (!state.initialLoaded && app.getHostCapabilities()?.serverTools) {
+      if ((!state.initialLoaded || state.cidConfirmed) && app.getHostCapabilities()?.serverTools) {
         try {
           await callAppTool("panel_list_tasks", {});
         } catch (_e) {}
       }
-    }, 280);
+    }, 220);
   } catch (err) {
     state.error = `连接宿主失败: ${err?.message || err}`;
     render(false);
