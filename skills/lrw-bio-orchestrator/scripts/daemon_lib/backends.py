@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .array_diag import collect_array_failure_diagnostics
 from .core import (
     IS_WINDOWS,
     find_real_bash,
@@ -655,16 +656,23 @@ def query_lrw_job_once(bridge: LrwMcpBridge, receipt: dict[str, Any], tail_lines
 
         stdout_raw = str(diag.get("stdout_tail") or "")
         stderr_raw = str(diag.get("stderr_tail") or "")
-        if htype == "scheduler_array" and done and not stdout_raw.strip() and not stderr_raw.strip():
-            try:
-                logs_res = bridge.call_tool("workspace_slurm_logs", {"workspace_id": ws_id, "job_id": job_id})
-                if isinstance(logs_res, dict):
-                    stdout_raw = str(logs_res.get("stdout") or logs_res.get("stdout_tail") or "")
-                    stderr_raw = str(logs_res.get("stderr") or logs_res.get("stderr_tail") or "")
-                elif isinstance(logs_res, str):
-                    stdout_raw = logs_res
-            except Exception:
-                pass
+        if htype == "scheduler_array" and done:
+            if rc is not None and rc != 0:
+                arr_err, arr_out = collect_array_failure_diagnostics(bridge, receipt)
+                if arr_err:
+                    stderr_raw = f"{arr_err}\n\n{stderr_raw}".strip() if stderr_raw.strip() else arr_err
+                if arr_out:
+                    stdout_raw = f"{arr_out}\n\n{stdout_raw}".strip() if stdout_raw.strip() else arr_out
+            if not stdout_raw.strip() and not stderr_raw.strip():
+                try:
+                    logs_res = bridge.call_tool("workspace_slurm_logs", {"workspace_id": ws_id, "job_id": job_id})
+                    if isinstance(logs_res, dict):
+                        stdout_raw = str(logs_res.get("stdout") or logs_res.get("stdout_tail") or "")
+                        stderr_raw = str(logs_res.get("stderr") or logs_res.get("stderr_tail") or "")
+                    elif isinstance(logs_res, str):
+                        stdout_raw = logs_res
+                except Exception:
+                    pass
 
         return {
             "done": done,

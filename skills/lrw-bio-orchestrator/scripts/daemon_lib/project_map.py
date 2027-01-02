@@ -15,6 +15,8 @@ _STAGES_START = "<!-- PROJECT_STAGES_START -->"
 _STAGES_END = "<!-- PROJECT_STAGES_END -->"
 _DECISIONS_START = "<!-- PROJECT_DECISIONS_START -->"
 _DECISIONS_END = "<!-- PROJECT_DECISIONS_END -->"
+_PIVOTS_START = "<!-- PROJECT_PIVOTS_START -->"
+_PIVOTS_END = "<!-- PROJECT_PIVOTS_END -->"
 
 
 def _default_project_root(task_dir: Path) -> Path:
@@ -172,7 +174,7 @@ def parse_audit_sections(audit_text: str) -> tuple[str, dict[str, str]]:
 
     entry: dict[str, str] = {}
     if entry_raw:
-        allowed = {"GOAL", "METHOD", "OUTPUTS", "FINDINGS", "DECISIONS"}
+        allowed = {"GOAL", "METHOD", "OUTPUTS", "FINDINGS", "DECISIONS", "NEXT_PIVOT", "OPEN_QUESTIONS"}
         for ln in entry_raw.splitlines():
             s = ln.strip()
             if not s or s.startswith("```"):
@@ -249,7 +251,10 @@ def _render_initial_project_map(ts: str) -> str:
         f"{_STAGES_END}\n\n"
         "## 三、关键路线决策、偏差与待跟进风险\n"
         f"{_DECISIONS_START}\n"
-        f"{_DECISIONS_END}\n"
+        f"{_DECISIONS_END}\n\n"
+        "## 四、未决问题、反常线索与下一阶段切入建议 (OPEN_QUESTIONS / NEXT_PIVOT)\n"
+        f"{_PIVOTS_START}\n"
+        f"{_PIVOTS_END}\n"
     )
 
 
@@ -263,6 +268,7 @@ def upsert_project_map(
     outputs: str = "",
     findings: str = "",
     decisions: str = "",
+    next_pivot: str = "",
 ) -> Path:
     """原子更新项目根目录唯一 PROJECT_MAP.md（保留用户手写的课题总目标，按任务名原地更新行与决策）。"""
     ts = now_iso()
@@ -337,6 +343,33 @@ def upsert_project_map(
             dec_block = "\n" + "\n".join(out_bullets) + "\n"
             text = d_pre + _DECISIONS_START + dec_block + _DECISIONS_END + d_post
 
+    # 3. 原地更新未决问题、反常线索与下一阶段切入建议（支撑阶段间科学复盘与方向校准）
+    clean_piv = _clean_cell(next_pivot, 200)
+    if clean_piv and clean_piv not in ("无", "无未决问题", "-", "N/A", "none", "None"):
+        if _PIVOTS_START not in text or _PIVOTS_END not in text:
+            text = (
+                text.rstrip()
+                + "\n\n## 四、未决问题、反常线索与下一阶段切入建议 (OPEN_QUESTIONS / NEXT_PIVOT)\n"
+                + f"{_PIVOTS_START}\n{_PIVOTS_END}\n"
+            )
+        p_pre, p_rest = text.split(_PIVOTS_START, 1)
+        p_mid, p_post = p_rest.split(_PIVOTS_END, 1)
+        p_bullets = [ln for ln in p_mid.splitlines() if ln.strip().startswith("-")]
+        p_prefix = f"- **`{stage_key}`**"
+        new_p_bullet = f"- **`{stage_key}`** ({date_short}): {clean_piv}"
+        found_p = False
+        out_p_bullets: list[str] = []
+        for pb in p_bullets:
+            if pb.strip().startswith(p_prefix):
+                out_p_bullets.append(new_p_bullet)
+                found_p = True
+            else:
+                out_p_bullets.append(pb)
+        if not found_p:
+            out_p_bullets.append(new_p_bullet)
+        piv_block = "\n" + "\n".join(out_p_bullets) + "\n"
+        text = p_pre + _PIVOTS_START + piv_block + _PIVOTS_END + p_post
+
     tmp = map_path.with_name(f".{map_path.name}.{os.getpid()}.tmp")
     try:
         write_text_utf8_lf(tmp, text)
@@ -382,6 +415,7 @@ def update_project_map_on_pass(task_dir: Path, spec_file: Path, audit_text: str,
             outputs=entry.get("OUTPUTS") or f"`{task_dir.name}/results/` (见 README.md)",
             findings=entry.get("FINDINGS") or fb_findings or "已通过验收（见 README.md）",
             decisions=entry.get("DECISIONS") or "",
+            next_pivot=entry.get("NEXT_PIVOT") or entry.get("OPEN_QUESTIONS") or "",
         )
         print(f"[全局地图已更新] {map_path}", flush=True)
     except Exception as exc:

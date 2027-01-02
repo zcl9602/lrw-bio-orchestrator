@@ -35,13 +35,9 @@ description: >-
    - **可选省轮次捷径（非硬门槛）**：若已明确工作区或任务目录，可先运行 1 条零 Token `python $runner init [任务目录] --backend lrw --workspace <工作区名>` 一次拿齐精简环境索引、`servers/*.md` 路径与 `PROJECT_MAP.md` 摘要（省略 `[任务目录]` 时纯只读不建目录），省去反复调 `workspace_status`/`workspace_cluster_info`/读档案；需要探查真实原始数据文件或上游表头时，照常按需用 `lrworkspace` MCP。
    - **强制两段过审 + 阶段二默认 Co-PI 异构红队预审 + 落盘可读蓝图（立意深度 + 方法细节缺一不可）**：架构师每轮按“目标 → 输入 → 方法细节 → 拆分 → 验收”的顺序聚焦当前阶段相关的所有问题并推进，且必须完整走完两段过审：
      1. **阶段一（`STATUS: DEBATE [阶段一：工作内容与前提确认]`）**：由 `bio-architect`（`Neon High`）与研究者深度碰撞**科学目的、这套方案做完能解释什么生物学机制/演化规律、相比常规套路有什么创新切入点**、前提盲区、输入/样本/参考版本、暂不做什么及长任务拆份（**阶段一不启动 Co-PI**，避免前提未对齐前白吵）。
-     2. **阶段二初稿 → 默认 Co-PI 异构红队预审（`bio-co-pi`，`Gemini Helium (XHigh)`，最多 3 轮，早停 + 增量补丁）**：阶段一确认、架构师写出阶段二方法蓝图初稿后，**在交给研究者审阅前**默认自动执行（仅当用户明确要求“跳过 Co-PI”时跳过）：
-        - 主对话先把架构师阶段二初稿落盘到 `<任务目录>/01_method_draft.md`，随即直接 `invoke_subagent` 唤醒插件原生注册的 `bio-co-pi`（`Role: "Bio Co-PI"`, `Model: "Gemini Helium (XHigh)"`），**传文件路径指针**（`00_request.md`、`01_method_draft.md`、`PROJECT_MAP.md` 与精简环境摘要）而非在主对话反复粘贴长文；
-        - Co-PI 从**解释力 + 创新性 + 证据边界**三维度深度审视（能否真正解释机制而非罗列现象、是否平庸套路及更有洞察力的切入建议、统计/对照/泄漏硬伤、判别力优先与“暂不做”/停止条件、衔接历史未决项），输出严控 **≤ 100 行**，首行 `STATUS: APPROVED` 或 `STATUS: REVISE`，列清 `BLOCKER`、`UNREASONABLE`、`QUESTION` 与 `ROUND_SUMMARY`；
-        - **第 1 轮即 `STATUS: APPROVED`**：立即早停，直接把 Co-PI 结论与 `QUESTION` 附进蓝图交付研究者（零额外架构师轮次）；
-        - **中间 `STATUS: REVISE` 轮次（第 1～2 轮）**：把 Co-PI 意见发给 `bio-architect`，强制要求 `MODE = CO_PI_DELTA` **只吐逐条回应与局部补丁，严禁重写全文**；再把紧凑补丁通过 `send_message` 转发给同一热会话 `bio-co-pi` 核销；
-        - **收敛定稿（第 2～3 轮 `APPROVED` 或满 3 轮上限）**：让 `bio-architect` 按 `MODE = CO_PI_CONSOLIDATE` 一次性把已采纳补丁合并进完整阶段二蓝图，并附紧凑的「Co-PI 异构预审结论与残留分歧（Helium XHigh）」及 `QUESTION`。
-     3. **阶段二交付研究者确认（`STATUS: DEBATE [阶段二：方法细节确认]`）**：**主对话立即把经 Co-PI 预审收敛后的完整蓝图写入 `<任务目录>/01_method_draft.md` 并给出可点击链接**（覆盖：科学目的与暂不做什么、输入/输出流向表、逐步软件/自写脚本与预期核心命令骨架、关键参数决策表、并行策略与验收/停止条件、Co-PI 预审结论与残留分歧、待研究者拍板项），方便用户在编辑器中逐条核对；后续小幅微调原地更新该文件，不再重复触发 3 轮 Co-PI。
+     2. **阶段二初稿 → 默认后台 Co-PI 异构红队预审（`daemon_runner.py co-pi`，`Helium XHigh` ↔ `Neon High`，最多 3 轮，零主对话传话筒消耗）**：阶段一确认、架构师写出阶段二方法蓝图初稿后，**在交给研究者审阅前**默认自动执行（仅当用户明确要求“跳过 Co-PI”时跳过）：
+        - **首选零传话筒方式**：主对话将架构师阶段二初稿落盘到 `<任务目录>/01_method_draft.md`（同步确保有简短 `00_request.md`），随即直接运行 1 条 `python -u $runner co-pi <任务目录> [--backend lrw --workspace <工作区名>]`——由脚本在独立热会话内完成 `Helium XHigh` Co-PI ↔ `Neon High` 架构师最多 3 轮互审（第 1 轮无硬伤即早停；中间轮次 `MODE = CO_PI_DELTA` 仅吐增量补丁不重写全文；收敛后一次性合并进 `01_method_draft.md` 并记录完整历程至 `state/co_pi_review.md`），**主对话绝不在两个 subagent 之间来回复制粘贴百行蓝图**！（仅当无 CLI 环境时才回退 `invoke_subagent` 唤醒原生 `bio-co-pi` 传路径指针互审。）
+     3. **阶段二交付研究者确认（`STATUS: DEBATE [阶段二：方法细节确认]`）**：给出经 Co-PI 预审原地更新后的 `<任务目录>/01_method_draft.md` 可点击链接（覆盖：科学目的/解释力/创新点与暂不做什么、输入/输出流向表、逐步软件/自写脚本与预期核心命令骨架、关键参数决策表、并行策略与验收/停止条件、Co-PI 预审结论与残留分歧、待研究者拍板项），方便用户在编辑器中逐条核对；后续小幅微调原地更新该文件，不再重复触发 3 轮 Co-PI。
      主对话原样转达待拍板项（合适时可用 `ask_question` 或自然对话交互），等用户回应后再用 `send_message` 回传同一架构师 subagent；**若架构师跳过阶段二直接输出 `01_spec.md`，主对话禁止落盘，必须立刻打回要求补走「阶段二：方法细节确认」并输出可读方法蓝图**；严禁主对话替用户默认确认或跳过讨论；
    - **与 `/goal` 协作边界（防冲突）**：立项两段过审期间严禁因为处于 `/goal` 模式而跳过讨论或代用户拍板；只有两段过审完成、签发 `01_spec.md` 并交给 `daemon_runner.py` 后，才进入 `/goal` 无人值守执行阶段（期间严禁主动轮询或绕开 `daemon_runner.py` 手改脚本，被动等待回调与子代理摘要）；
    - **定稿后代码问题免打扰**：方案一旦在首轮讨论确定，后续因纯代码/工程问题（不改变科学问题、分组、核心阈值或输入输出契约）需要架构师时，由架构师自行拍板推进，不再拉起用户讨论（仅发 `[摘要]`）；涉及科学契约变更或真实数据异常时才交回用户；
@@ -49,7 +45,7 @@ description: >-
    - 只有双方充分讨论确认并收到正式 `01_spec.md` 后，才落盘到 `<任务目录>/01_spec.md`（同步留一份 `00_request.md`，并清理已定稿的临时草稿 `01_method_draft.md`，确保唯一权威蓝图）。
 2. **第二步交由守护脚本接管执行（含跑后对账与 1 页 `PROJECT_MAP.md` 自动维护）**：写入 `<任务目录>/01_spec.md` 后直接加 `--skip-architect` 调用 `python -u .../daemon_runner.py run`（避免重复跑立项），由脚本自动走写码 → 实际环境极小数据 `smoke_test`（`lrw` 自动上传至远端计算节点/服务器执行） → 异构审码 → 哈希锁 → 执行监控 → 结果终审（`PASS` 后自动写入含「实际执行 vs 原方案对账」与实际执行命令摘要的 `README.md`，并自动更新项目根目录唯一的 1 页 `PROJECT_MAP.md`） → 可选出图。
    - **严禁屏蔽实时输出**：启动 `daemon_runner.py` 时**禁止**套 `nohup ... > log 2>&1 &` 再用 `tail -f /dev/null` 等待（会吞掉实时进度流，让界面看起来像卡死）。直接前台运行 `python -u daemon_runner.py ...` 让后台任务窗口实时刷出进度；如确需额外留存日志文件，使用 `2>&1 | tee <log>`（或 `tail --pid="$DPID" -f <log>`），严禁监听 `/dev/null`。
-3. **长任务必须按份串行闭环**：若架构师将长任务拆成 `N` 份（如 `01_<stage>/`、`02_<stage>/`…），主对话**一次只推进当前一份**（写脚本 → 实际环境极小数据 `smoke_test` → 审核 → 运行 → 验收归档）。等当前份拿到 `PASS` 并归档（自动刷新 `PROJECT_MAP.md`）后，再把实际产出摘要与 `PROJECT_MAP.md` 路径传给同一个 `bio-architect` subagent 签发下一份 `01_spec.md`；禁止提前批量写完所有阶段脚本或一次全链提交。
+3. **长任务必须按份串行闭环 + 阶段间科学复盘（Stage Pivot Check）**：若架构师将长任务拆成 `N` 份（如 `01_<stage>/`、`02_<stage>/`…），主对话**一次只推进当前一份**（写脚本 → 实际环境极小数据 `smoke_test` → 审核 → 运行 → 验收归档）。等当前份拿到 `PASS` 并归档（自动把新暴露的反常/阴性线索与切入建议刷入 `PROJECT_MAP.md` 第四节 `OPEN_QUESTIONS / NEXT_PIVOT`）后，再把上一阶段 `README.md` 与 `PROJECT_MAP.md` 路径传给 `bio-architect` 先做 5～10 行**阶段间科学复盘与方向校准**（看前期结果解释了什么、是否该调整下一阶段问法或放大新线索），与研究者确认后再推下一份 `01_spec.md`；禁止机械盲推后续阶段。
 4. **最终呈现（Present，按需触发）**：全部阶段收官且用户明确要求生成汇报/演示稿/总结 HTML 时，按同插件内的 `present-html` 技能（`../present-html/SKILL.md`）输出“黄金三段式（方法前置卡 → Base64 WebP 白框原图 → 逐面板导览）”、零交互、可打印 PDF 的静态 HTML（含预览版与离线便携版，并通过零反引号/零 LaTeX/零 `onclick` 自检）。平时运行与监控期间不要读取 `../present-html/SKILL.md`。
 
 ## `00_request.md` 最小模板
@@ -78,8 +74,9 @@ python -u $runner workspaces
 # 可选：零 Token 起手工具（一次拿齐精简环境索引与 PROJECT_MAP.md；省略任务目录时纯只读）
 python -u $runner init [任务目录] --backend lrw --workspace <工作区名>
 
-# 仅在架构师要求 NEED_ENV_PROBE 时补探环境
+# 仅在架构师要求 NEED_ENV_PROBE 时补探环境；阶段二初稿落盘 01_method_draft.md 后零传话筒跑 Co-PI 预审
 python -u $runner probe-env --backend lrw --workspace <工作区名> --tools codeml,mcscanx
+python -u $runner co-pi <任务目录> --backend lrw --workspace <工作区名>
 
 # 已有架构师定稿的 01_spec.md 时，跳过重复立项直接跑执行闭环（提交后持续零 Token 后台监控并自动验收归档）
 python -u $runner run <任务目录> --skip-architect --backend lrw --workspace <工作区名>

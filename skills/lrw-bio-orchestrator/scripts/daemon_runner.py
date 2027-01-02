@@ -34,6 +34,7 @@ if _SCRIPTS_DIR not in sys.path:
 
 from daemon_lib.commands import (
     cmd_cancel,
+    cmd_co_pi,
     cmd_debate,
     cmd_init,
     cmd_status,
@@ -185,6 +186,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_pe.add_argument("--tools", default="", help="额外重点探测的软件名（逗号分隔，如 codeml,mcscanx）")
     p_pe.add_argument("--paths", default="", help="额外重点探测的数据目录路径（逗号分隔）")
 
+    p_cp = sub.add_parser("co-pi", help="对阶段二 01_method_draft.md 独立执行最多 3 轮异构 Co-PI 红队互审并原地更新蓝图（零主对话传话筒开销）")
+    add_common_flags(p_cp, suppress_defaults=True)
+    p_cp.add_argument("task_dir", help="包含 01_method_draft.md 的任务目录路径")
+    add_execution_override_flags(p_cp)
+
     p_deb = sub.add_parser("debate", help="回应或反驳架构师的立项质疑，支持多轮学术争辩直至达成共识或签署风险放行")
     add_common_flags(p_deb, suppress_defaults=True)
     p_deb.add_argument("task_dir", help="处于 DEBATING / NEED_HUMAN 状态的任务目录")
@@ -215,7 +221,7 @@ def main() -> None:
     configure_stdio_utf8()
     # 兼容旧习惯 `python daemon_runner.py tasks/xxx`（未写子命令且首参是目录时自动视为 run）
     argv = sys.argv[1:]
-    known_subcmds = {"workspaces", "init", "run", "resume", "status", "cancel", "watch-array", "probe-env", "debate", "viz", "learn-viz", "update", "-h", "--help"}
+    known_subcmds = {"workspaces", "init", "run", "resume", "status", "cancel", "watch-array", "probe-env", "co-pi", "debate", "viz", "learn-viz", "update", "-h", "--help"}
     if argv and argv[0] not in known_subcmds and not argv[0].startswith("-") and Path(argv[0]).exists():
         argv = ["run", *argv]
 
@@ -261,6 +267,8 @@ def main() -> None:
                 winfo = bridge.ensure_workspace_ready(ws_target, allow_login_popup=True)
                 doc_p = resolve_server_doc_path(sdir, str(winfo.get("name") or ws_target), "lrw")
                 auto_probe_lrw_environment(bridge, winfo, doc_p, extra_tools=etools, extra_paths=epaths)
+    elif args.subcmd == "co-pi":
+        cmd_co_pi(args)
     elif args.subcmd == "debate":
         cmd_debate(args)
     elif args.subcmd == "viz":

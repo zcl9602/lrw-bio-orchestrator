@@ -677,3 +677,79 @@ def cmd_watch_array(args: argparse.Namespace) -> None:
     print(f"[摘要] {tdir.name}: 作业阵列 {job_id} 已完成，自动接续 daemon_runner.py resume...", flush=True)
     args.skip_architect = True
     execute_workflow(tdir, args, is_resume=True)
+
+
+def cmd_co_pi(args: argparse.Namespace) -> None:
+    """在独立子进程内对 01_method_draft.md 运行最多 3 轮 Helium XHigh Co-PI ↔ Neon High 架构师异构互审，彻底免去主对话传话筒开销。"""
+    task_dir = Path(args.task_dir).resolve()
+    prompts_dir = resolve_dir_default(args.prompts_dir, "prompts")
+    servers_dir = resolve_dir_default(args.servers_dir, "servers")
+    draft_file = task_dir / "01_method_draft.md"
+    req_file = task_dir / "00_request.md"
+    debate_file = task_dir / "01_debate.md"
+
+    if not draft_file.is_file() or not draft_file.read_text(encoding="utf-8-sig").strip():
+        raise RuntimeError(
+            f"未找到非空的阶段二方法蓝图草稿: {draft_file}（请先将架构师阶段二初稿落盘至 01_method_draft.md 后再调用 co-pi）"
+        )
+
+    watch = load_watch_state(task_dir)
+    saved_tgt = dict(watch.get("target") or {})
+    for k in ("backend", "workspace", "server_doc", "work_subdir", "lrw_route", "cpu"):
+        val = getattr(args, k, None)
+        if val is not None and val != "auto":
+            saved_tgt[k] = val
+
+    pref_doc = saved_tgt.get("server_doc") or (
+        "local" if saved_tgt.get("backend") == "local" else saved_tgt.get("workspace")
+    )
+    docs_text = build_architect_env_index(servers_dir, preferred_doc=str(pref_doc) if pref_doc else None)
+    hint_block = "\n".join(f"- {k.upper()}: {v}" for k, v in saved_tgt.items() if v) or "(按环境档案自动匹配)"
+
+    req_text = (
+        req_file.read_text(encoding="utf-8-sig").strip()
+        if req_file.is_file()
+        else "(未提供独立 00_request.md，请以阶段一对齐记录与阶段二蓝图初稿为准)"
+    )
+    debate_text = debate_file.read_text(encoding="utf-8-sig").strip() if debate_file.is_file() else ""
+    draft_raw = draft_file.read_text(encoding="utf-8-sig").strip()
+    if not draft_raw.upper().startswith("STATUS: DEBATE"):
+        draft_raw = f"STATUS: DEBATE [阶段二：方法细节确认]\n\n{draft_raw}"
+
+    project_map_path = resolve_project_map_path(task_dir, explicit_path=getattr(args, "project_map", None))
+    pm_excerpt = load_project_map_excerpt(project_map_path)
+    pm_block = f"\n\n{pm_excerpt}" if pm_excerpt else ""
+
+    final_draft, meta = run_co_pi_blueprint_review(
+        task_dir=task_dir,
+        draft_text=draft_raw,
+        req_text=req_text,
+        debate_text=debate_text,
+        docs_text=docs_text,
+        hint_block=hint_block,
+        pm_block=pm_block,
+        prompts_dir=prompts_dir,
+        watch=watch,
+        architect_model=getattr(args, "architect_model", MODEL_ARCHITECT),
+        co_pi_model=getattr(args, "co_pi_model", MODEL_CO_PI),
+        agy_bin=args.agy_bin,
+        agy_mode=args.agy_mode,
+        max_rounds=getattr(args, "max_co_pi_rounds", DEFAULT_MAX_CO_PI_ROUNDS),
+    )
+
+    out_path = sync_method_draft_file(task_dir, final_draft)
+    if out_path is None:
+        write_text_utf8_lf(draft_file, final_draft + "\n")
+        out_path = draft_file
+    watch["phase"] = "DEBATING"
+    save_watch_state(task_dir, watch)
+
+    print(
+        f"[Co-PI 后台预审完成] verdict={meta.get('verdict')} | rounds={meta.get('rounds')} | "
+        f"draft={out_path} | log={meta.get('log_file')}",
+        flush=True,
+    )
+    tail_marker = "### Co-PI"
+    if tail_marker in final_draft:
+        excerpt = tail_marker + final_draft.split(tail_marker, 1)[1]
+        print("\n" + "\n".join(excerpt.strip().splitlines()[:35]), flush=True)

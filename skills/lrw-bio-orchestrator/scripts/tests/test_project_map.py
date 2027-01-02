@@ -176,6 +176,168 @@ class TestProjectMapAndReconciliation(unittest.TestCase):
             self.assertIn("项目全局地图", excerpt)
             self.assertIn("01_qc", excerpt)
 
+    def test_project_map_next_pivot_and_legacy_map_upgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "demo_proj"
+            t1 = proj / "tasks" / "01_screen"
+            t1.mkdir(parents=True)
+            spec1 = t1 / "01_spec.md"
+            spec1.write_text("## 1. 科学目的\n筛查候选区域。\n", encoding="utf-8")
+            map_path = proj / "PROJECT_MAP.md"
+
+            # Simulate an older PROJECT_MAP.md without Section 4 markers
+            legacy_map = (
+                "# 项目全局地图 (PROJECT_MAP)\n\n"
+                "> 最后更新：`2026-12-01T00:00:00Z`\n\n"
+                "## 二、阶段总览与进展账\n\n"
+                "| 阶段/任务 | 状态 | 科学目标 | 核心方法与关键参数 | 核心产出 | 关键结论（[事实]/[线索]） | 更新日期 |\n"
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n"
+                "<!-- PROJECT_STAGES_START -->\n<!-- PROJECT_STAGES_END -->\n\n"
+                "## 三、关键路线决策、偏差与待跟进风险\n"
+                "<!-- PROJECT_DECISIONS_START -->\n<!-- PROJECT_DECISIONS_END -->\n"
+            )
+            map_path.write_text(legacy_map, encoding="utf-8")
+
+            audit_txt = (
+                "STATUS: PASS\n=== ARCHIVE_NOTES ===\n完成。\n=== PROJECT_MAP_ENTRY ===\n"
+                "GOAL: 筛查候选调控区\n"
+                "METHOD: bedtools intersect\n"
+                "OUTPUTS: results/candidates.tsv\n"
+                "FINDINGS: [事实] 检出 142 个高置信区段\n"
+                "DECISIONS: 无\n"
+                "NEXT_PIVOT: 亚组 B 出现显著反向富集，下一阶段优先拆解序列组成混杂\n"
+            )
+            project_map.update_project_map_on_pass(t1, spec1, audit_txt, map_path)
+            updated = map_path.read_text(encoding="utf-8")
+            self.assertIn("OPEN_QUESTIONS / NEXT_PIVOT", updated)
+            self.assertIn("亚组 B 出现显著反向富集", updated)
+
+    def test_cmd_co_pi_subcommand_updates_method_draft_in_place(self) -> None:
+        from unittest import mock
+        import daemon_runner
+        from daemon_lib import commands
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prompts_dir = root / "agents"
+            servers_dir = root / "servers"
+            prompts_dir.mkdir()
+            servers_dir.mkdir()
+            (prompts_dir / "bio-architect.md").write_text("# arch\n", encoding="utf-8")
+            (prompts_dir / "bio-co-pi.md").write_text("# co-pi\n", encoding="utf-8")
+            (servers_dir / "local.md").write_text(
+                "# Server Profile: local\n- BACKEND: local\n- AUTO_PROBED_AT: 2026-01-01T00:00:00Z\n",
+                encoding="utf-8",
+            )
+
+            tdir = root / "tasks" / "01_model"
+            tdir.mkdir(parents=True)
+            (tdir / "00_request.md").write_text("# Goal\nTest explanatory power.\n", encoding="utf-8")
+            (tdir / "01_method_draft.md").write_text(
+                "## 1. 科学目的\n检验基因体内部机制。\n\n## 3. 逐步流程与预期命令骨架\nStep 1: python calc.py\n\n## 4. 关键参数决策表\n| p | 0.05 |\n",
+                encoding="utf-8",
+            )
+
+            parser = daemon_runner.build_arg_parser()
+            args = parser.parse_args([
+                "--prompts-dir", str(prompts_dir),
+                "--servers-dir", str(servers_dir),
+                "co-pi", str(tdir), "--backend", "local",
+            ])
+
+            with mock.patch("daemon_lib.co_pi.run_agy_agent", return_value="STATUS: APPROVED\n\n### QUESTION\n- 请确认对照组样本阈值\n") as m_agy:
+                commands.cmd_co_pi(args)
+
+            self.assertEqual(m_agy.call_count, 1)
+            updated_draft = (tdir / "01_method_draft.md").read_text(encoding="utf-8")
+            self.assertIn("Co-PI 异构预审结论", updated_draft)
+            self.assertIn("请确认对照组样本阈值", updated_draft)
+            self.assertTrue((tdir / "state" / "co_pi_review.md").is_file())
+
+    def test_array_failure_diagnostics_catches_nonzero_status_and_missing_subtask_logs(self) -> None:
+        from unittest import mock
+        from daemon_lib import backends
+
+        bridge = mock.MagicMock()
+        run_rel = "._lrworkspace_jobs/run.demo123"
+        receipt = {
+            "backend": "lrw",
+            "handle_type": "scheduler_array",
+            "workspace_id": "ws-demo",
+            "job_id": "9901",
+            "run_relative": run_rel,
+            "array_tasks": 3,
+        }
+
+        def _fake_call(tool: str, payload: dict[str, object]) -> dict[str, object]:
+            if tool == "workspace_diagnose_job":
+                jid = str(payload["job_id"])
+                if jid == "9901":
+                    # Simulates main array job returning succeeded Task 2's stdout while overall state is Failed
+                    return {"state": "Failed", "exit_code": 1, "stdout_tail": "Task 2 completed cleanly", "stderr_tail": ""}
+                if jid == "9901_1":
+                    # Task 1 died of OOM before creating any files in array.0001/{out,err}
+                    return {"state": "OutOfMemory", "exit_code": 137, "signatures": ["oom_killed"], "stderr_tail": "oom-kill event"}
+                return {"state": "Unknown", "exit_code": 1}
+            if tool == "workspace_read_file":
+                rp = str(payload["relative_path"])
+                if rp.endswith("manifest.tsv"):
+                    return {
+                        "content": (
+                            "task_id\tcommand_start\tcommand_end\tcommand_count\tcommand_file\n"
+                            "1\t1\t1\t1\tcmd.0001.sh\n"
+                            "2\t2\t2\t1\tcmd.0002.sh\n"
+                            "3\t3\t3\t1\tcmd.0003.sh\n"
+                        )
+                    }
+                if rp.endswith("commands.tsv"):
+                    return {
+                        "content": (
+                            "command_index\tsource_line\tcommand_json\n"
+                            '1\t1\t"meryl count sample_A"\n'
+                            '2\t2\t"meryl count sample_B"\n'
+                            '3\t3\t"meryl count sample_C"\n'
+                        )
+                    }
+                if "status.9901-2." in rp:
+                    return {"content": "command_index\texit_status\n2\t0\n"}
+                if "status.9901-3." in rp:
+                    return {"content": "command_index\texit_status\n3\t127\n"}
+                if "job.9901-3." in rp and rp.endswith(".err"):
+                    return {"content": "meryl: error loading shared libraries"}
+                return {"content": ""}
+            if tool == "workspace_search_files":
+                rp = str(payload["relative_path"])
+                if rp.endswith("/out"):
+                    # Note: NO status or out file for Task 1! Only Tasks 2 and 3 exist.
+                    return {
+                        "files": [
+                            f"{run_rel}/array.0001/out/status.9901-2.100.tsv",
+                            f"{run_rel}/array.0001/out/job.9901-2.100.out",
+                            f"{run_rel}/array.0001/out/status.9901-3.100.tsv",
+                            f"{run_rel}/array.0001/out/job.9901-3.100.out",
+                        ]
+                    }
+                if rp.endswith("/err"):
+                    return {
+                        "files": [
+                            f"{run_rel}/array.0001/err/job.9901-2.100.err",
+                            f"{run_rel}/array.0001/err/job.9901-3.100.err",
+                        ]
+                    }
+            raise AssertionError(f"Unexpected tool call: {tool}({payload})")
+
+        bridge.call_tool.side_effect = _fake_call
+        snap = backends.query_lrw_job_once(bridge, receipt)
+        self.assertTrue(snap["done"])
+        self.assertEqual(snap["exit_code"], 1)
+        err_tail = snap["stderr_tail"]
+        self.assertIn("nonzero_status_tasks=[3]", err_tail)
+        self.assertIn("missing_all_log_tasks=[1]", err_tail)
+        self.assertIn("error loading shared libraries", err_tail)
+        self.assertIn("OutOfMemory", err_tail)
+        self.assertIn("meryl count sample_A", err_tail)
+
 
 if __name__ == "__main__":
     unittest.main()
