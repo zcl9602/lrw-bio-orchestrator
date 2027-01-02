@@ -26,6 +26,12 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+from daemon_lib.agent_config import (
+    build_agent_roster_snapshot,
+    compute_pipeline_stages_state,
+    reset_all_agent_overrides,
+    save_agent_override,
+)
 from daemon_lib.core import (
     DEFAULT_CODE_CONFIRM_TIMEOUT_SEC,
     IS_WINDOWS,
@@ -293,11 +299,14 @@ def build_panel_snapshot(data_dir: Path | None, selected_task_dir: str | None = 
         # 优先默认选中正等待确认代码或运行中的任务
         waiting = next((t for t in tasks if load_watch_state(t).get("phase") == "WAITING_CODE_CONFIRM"), None)
         chosen = waiting or tasks[0]
+    chosen_watch = load_watch_state(chosen) if chosen is not None else {}
     detail = build_task_detail_payload(chosen) if chosen is not None else None
     return {
         "generated_at": now_iso(),
         "tasks": items,
         "selected": detail,
+        "pipeline": compute_pipeline_stages_state(chosen_watch, chosen),
+        "agent_system": build_agent_roster_snapshot(chosen, chosen_watch),
     }
 
 
@@ -397,6 +406,39 @@ def handle_add_root(path_str: str, data_dir: Path | None) -> dict[str, Any]:
     return snap
 
 
+def handle_set_agent_model(args: dict[str, Any], data_dir: Path | None) -> dict[str, Any]:
+    agent_key = str(args.get("agent_key") or "").strip()
+    scope = str(args.get("scope") or "global").strip().lower()
+    if scope not in ("global", "task"):
+        scope = "global"
+    reset = bool(args.get("reset", False))
+    td_raw = str(args.get("task_dir") or "").strip()
+    td_path = Path(td_raw).expanduser().resolve() if td_raw else None
+
+    if reset and agent_key == "all":
+        reset_all_agent_overrides(scope=scope, task_dir=td_path)
+        note = "已将全部 Agent 恢复为推荐异构默认排班" if scope == "global" else "已清除当前任务的自定义模型覆盖"
+    else:
+        save_agent_override(
+            agent_key=agent_key,
+            model=str(args.get("model") or "") or None,
+            thinking=str(args.get("thinking") or "") or None,
+            scope=scope,
+            task_dir=td_path,
+            reset=reset,
+        )
+        scope_cn = "当前任务" if scope == "task" else "全局默认"
+        note = (
+            f"已恢复 {agent_key} 的{scope_cn}推荐模型"
+            if reset
+            else f"已更新 {agent_key} ({scope_cn}) → {args.get('model')} · {args.get('thinking')}（下一轮调用自动热生效）"
+        )
+
+    snap = build_panel_snapshot(data_dir=data_dir, selected_task_dir=td_raw or None)
+    snap["notice"] = note
+    return snap
+
+
 PANE_META: dict[str, Any] = {
     "ui": {"resourceUri": APP_URI},
     "com.google.antigravity/ui": {
@@ -484,6 +526,24 @@ def get_mcp_tools_manifest() -> list[dict[str, Any]]:
             },
             "_meta": APP_ONLY_META,
         },
+        {
+            "name": "panel_set_agent_model",
+            "title": "Configure Agent Model and Thinking Strength",
+            "description": "App-only: set or reset model family and thinking tier for an orchestrator agent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_key": {"type": "string"},
+                    "model": {"type": "string"},
+                    "thinking": {"type": "string"},
+                    "scope": {"type": "string", "enum": ["global", "task"]},
+                    "reset": {"type": "boolean"},
+                    "task_dir": {"type": "string"},
+                },
+                "required": ["agent_key"],
+            },
+            "_meta": APP_ONLY_META,
+        },
     ]
 
 
@@ -541,6 +601,9 @@ class BioPanelMcpServer:
             if name == "panel_add_root":
                 snap = handle_add_root(str(args["path"]), self.data_dir)
                 return {"content": [{"type": "text", "text": snap.get("notice", "已添加目录")}], "structuredContent": snap}
+            if name == "panel_set_agent_model":
+                snap = handle_set_agent_model(args, self.data_dir)
+                return {"content": [{"type": "text", "text": snap.get("notice", "已更新模型配置")}], "structuredContent": snap}
             return {
                 "isError": True,
                 "content": [{"type": "text", "text": f"未知工具: {name}"}],

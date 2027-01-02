@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .agent_config import build_agent_roster_snapshot
 from .agy_client import read_first_status_line, run_agy_agent
 from .backends import query_local_job_once, query_lrw_job_once
 from .co_pi import is_stage2_method_draft, run_co_pi_blueprint_review
@@ -430,6 +431,14 @@ def cmd_init(args: argparse.Namespace) -> None:
     if doc_path is not None:
         print(f"环境档案路径      : {doc_path}")
     print(f"项目地图路径      : {pm_path} ({'已存在' if pm_path.is_file() else '尚未创建，首阶段立项后自动生成'})")
+    roster_info = build_agent_roster_snapshot(task_dir)
+    by_key = {a["key"]: a for a in roster_info["roster"]}
+    print(
+        f"  当前 Agent 模型排班: architect={by_key['architect']['subagent_label']}, "
+        f"co-pi={by_key['co_pi']['subagent_label']}, engineer={by_key['engineer']['badge']}, "
+        f"reviewer={by_key['code_reviewer']['badge']}, auditor={by_key['result_auditor']['badge']}, "
+        f"viz={by_key['visual_designer']['badge']}, brief={by_key['briefer']['badge']}"
+    )
     print("\n--- 供 bio-architect 使用的精简环境索引 ---")
     print(env_index)
     if pm_excerpt:

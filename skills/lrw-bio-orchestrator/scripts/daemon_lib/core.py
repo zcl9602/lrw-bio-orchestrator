@@ -228,11 +228,17 @@ def model_family_base(model_id: str) -> str:
     return low
 
 
-def resolve_agy_model_and_effort(model: str, thinking: str) -> tuple[str, str | None]:
+def resolve_agy_model_and_effort(
+    model: str,
+    thinking: str,
+    *,
+    respect_explicit_tier: bool = False,
+) -> tuple[str, str | None]:
     """
     将编排器短别名（neon/helium/carbon/hydrogen）或自定义模型 ID 解析为本机 `agy.exe` 兼容参数：
     - 短别名映射为 `agy models` 中的完整 ID（如 neon+high -> gemini-4-neon-high），且不再重复传 --effort；
-    - 已带档位后缀的完整 ID（如 gemini-helium-xhigh / claude-sonnet-5-5-high）原样保留，不传 --effort；
+    - 当 `respect_explicit_tier=True`（用户在侧边栏面板显式选定了档位）时，严格采用用户指定的档位（如 helium+high -> gemini-helium-high）；
+    - 已带档位后缀的完整 ID（如 gemini-helium-xhigh）原样保留，不传 --effort；
     - 其他无档位后缀的自定义模型名原样保留，并附带 --effort <tier>。
     """
     raw_model = (model or "").strip()
@@ -241,8 +247,8 @@ def resolve_agy_model_and_effort(model: str, thinking: str) -> tuple[str, str | 
 
     if low in AGY_MODEL_FAMILIES:
         prefix, supported = AGY_MODEL_FAMILIES[low]
-        if low == "helium" and tier in ("", "high", "xhigh", "exhigh", "max"):
-            # Helium 默认及 high/未指定档位统一提升为 xhigh，避免使用智能不足的 high 档位
+        if (not respect_explicit_tier) and low == "helium" and tier in ("", "high", "xhigh", "exhigh", "max"):
+            # 未显式指定覆盖时，Helium 默认及未指定/high 档位统一提升为 xhigh
             chosen = "xhigh"
         elif tier in supported:
             chosen = tier

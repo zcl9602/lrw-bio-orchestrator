@@ -13,6 +13,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any
 
+from .agent_config import record_agent_activity, resolve_role_model_and_thinking
 from .core import (
     DEFAULT_AGY_TURN_TIMEOUT_SEC,
     DEFAULT_SESSION_CACHE_TTL_SEC,
@@ -443,9 +444,22 @@ def run_agy_agent(
     state_dir.mkdir(parents=True, exist_ok=True)
 
     pre_mtime = expected_output_file.stat().st_mtime_ns if (expected_output_file and expected_output_file.is_file()) else None
-    resolved_model, resolved_effort = resolve_agy_model_and_effort(model, thinking)
-    thinking_norm = _normalize_thinking_tier(thinking)
+    eff_model, eff_thinking, has_user_override = resolve_role_model_and_thinking(role, model, thinking, task_dir=task_dir)
+    resolved_model, resolved_effort = resolve_agy_model_and_effort(
+        eff_model,
+        eff_thinking,
+        respect_explicit_tier=has_user_override,
+    )
+    thinking_norm = _normalize_thinking_tier(eff_thinking)
     template = os.environ.get("AGY_CMD_TEMPLATE")
+    turn_t0 = time.monotonic()
+    record_agent_activity(
+        task_dir,
+        role=role,
+        status="working",
+        resolved_model=resolved_model,
+        thinking=thinking_norm,
+    )
 
     saved_cid: str | None = None
     expired_cid: str | None = None
@@ -622,6 +636,15 @@ def run_agy_agent(
                 if resume_cid and idx_try + 1 < len(attempt_specs):
                     print(f"[会话回退] role={role} 旧会话 {resume_cid[:8]}... 不可用，自动新建会话并重发完整上下文", flush=True)
                     continue
+                record_agent_activity(
+                    task_dir,
+                    role=role,
+                    status="error",
+                    resolved_model=resolved_model,
+                    thinking=thinking_norm,
+                    elapsed_sec=time.monotonic() - turn_t0,
+                    detail=str(last_err)[:160],
+                )
                 raise last_err
             stdout_clean = parsed_text.strip()
             new_cid = str((final_result or {}).get("conversation_id") or resume_cid or "").strip() or None
@@ -674,6 +697,15 @@ def run_agy_agent(
                 if resume_cid and idx_try + 1 < len(attempt_specs):
                     print(f"[会话回退] role={role} 旧会话 {resume_cid[:8]}... 不可用，自动新建会话并重发完整上下文", flush=True)
                     continue
+                record_agent_activity(
+                    task_dir,
+                    role=role,
+                    status="error",
+                    resolved_model=resolved_model,
+                    thinking=thinking_norm,
+                    elapsed_sec=time.monotonic() - turn_t0,
+                    detail=str(last_err)[:160],
+                )
                 raise last_err
             stdout_clean = raw_stdout.strip()
             if stdout_clean:
@@ -703,4 +735,12 @@ def run_agy_agent(
         if written_n:
             print(f"[已解包脚本] {written_n} 个文件 -> {task_dir / 'scripts'}", flush=True)
 
+    record_agent_activity(
+        task_dir,
+        role=role,
+        status="done",
+        resolved_model=resolved_model,
+        thinking=thinking_norm,
+        elapsed_sec=time.monotonic() - turn_t0,
+    )
     return stdout_clean

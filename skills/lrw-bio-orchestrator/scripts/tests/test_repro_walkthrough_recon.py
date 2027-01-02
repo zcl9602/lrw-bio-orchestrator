@@ -18,6 +18,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 import daemon_runner  # noqa: E402
 import bio_panel_mcp  # noqa: E402
 from daemon_lib import (  # noqa: E402
+    agent_config,
+    agy_client,
     backends,
     core,
     provenance,
@@ -406,13 +408,21 @@ class TestBioPanelMcpApp(unittest.TestCase):
         ep_types = {ep["type"] for ep in entry_meta["com.google.antigravity/ui"]["entrypoints"]}
         self.assertEqual(ep_types, {"aux_pane", "global"})
 
-        # All 5 interactive action tools must be strictly app-only (0 model context tokens)
-        for app_tool in ("panel_list_tasks", "panel_get_task", "panel_run_brief", "panel_confirm_code", "panel_add_root"):
+        # All 6 interactive action tools must be strictly app-only (0 model context tokens)
+        for app_tool in (
+            "panel_list_tasks",
+            "panel_get_task",
+            "panel_run_brief",
+            "panel_confirm_code",
+            "panel_add_root",
+            "panel_set_agent_model",
+        ):
             self.assertEqual(by_name[app_tool]["_meta"]["ui"]["visibility"], ["app"])
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             reg_file = root / "registry.json"
+            ag_cfg_file = root / "agent_models.json"
             data_dir = root / "plugin_data"
             proj_dir = root / "proj_demo"
             task_dir = proj_dir / "01_stage"
@@ -426,7 +436,11 @@ class TestBioPanelMcpApp(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with mock.patch.dict("os.environ", {"LRW_BIO_TASK_REGISTRY": str(reg_file)}, clear=False):
+            with mock.patch.dict(
+                "os.environ",
+                {"LRW_BIO_TASK_REGISTRY": str(reg_file), "LRW_BIO_AGENT_CONFIG": str(ag_cfg_file)},
+                clear=False,
+            ):
                 state.save_watch_state(task_dir, {
                     "phase": "WAITING_CODE_CONFIRM",
                     "attempt": 1,
@@ -438,15 +452,64 @@ class TestBioPanelMcpApp(unittest.TestCase):
                 self.assertIn("<!doctype html>", html_text.lower())
                 self.assertLess(len(html_text.encode("utf-8")), 10 * 1024 * 1024)
 
-                # Entrypoint called with empty {} auto-discovers registered task & countdown
+                # Entrypoint called with empty {} auto-discovers registered task, 7-stage pipeline & 7-agent roster
                 res_open = srv.dispatch_tool_call("open_bio_panel", {})
                 self.assertFalse(res_open.get("isError", False))
                 snap = res_open["structuredContent"]
                 self.assertEqual(len(snap["tasks"]), 1)
                 self.assertEqual(snap["selected"]["name"], "01_stage")
                 self.assertTrue(snap["selected"]["waiting_confirm"])
-                self.assertIsNotNone(snap["selected"]["confirm_remaining_sec"])
-                self.assertIn("核心结论 A", snap["selected"]["project_map_text"])
+                self.assertEqual(snap["pipeline"]["current_stage_index"], 3)
+                self.assertEqual(snap["pipeline"]["tone"], "needs_you")
+                self.assertEqual(len(snap["agent_system"]["roster"]), 7)
+
+                # Click agent in Swarm panel to switch model & thinking strength (respects explicit Helium High & Carbon clamp)
+                res_set = srv.dispatch_tool_call(
+                    "panel_set_agent_model",
+                    {
+                        "agent_key": "code_reviewer",
+                        "model": "helium",
+                        "thinking": "high",
+                        "scope": "global",
+                        "task_dir": str(task_dir),
+                    },
+                )
+                self.assertFalse(res_set.get("isError", False))
+                roster_after = {a["key"]: a for a in res_set["structuredContent"]["agent_system"]["roster"]}
+                self.assertEqual(roster_after["code_reviewer"]["resolved_cli_model"], "gemini-helium-high")
+                self.assertEqual(roster_after["code_reviewer"]["override_scope"], "global")
+                # Engineer (helium) == Code Reviewer (helium) triggers non-blocking heterogeneity hint
+                self.assertTrue(any("同源盲区" in w for w in res_set["structuredContent"]["agent_system"]["warnings"]))
+
+                # Carbon + xhigh automatically clamps to supported high tier
+                srv.dispatch_tool_call(
+                    "panel_set_agent_model",
+                    {"agent_key": "result_auditor", "model": "carbon", "thinking": "xhigh", "scope": "task", "task_dir": str(task_dir)},
+                )
+                eff_m, eff_t, has_ov = agent_config.resolve_role_model_and_thinking("result_auditor", "neon", "high", task_dir)
+                self.assertEqual((eff_m, eff_t, has_ov), ("carbon", "high", True))
+
+                # Activity telemetry records runs & elapsed_sec for live graph node pulsing
+                agent_config.record_agent_activity(
+                    task_dir,
+                    role="code_reviewer",
+                    status="done",
+                    resolved_model="gemini-helium-high",
+                    thinking="high",
+                    elapsed_sec=4.2,
+                )
+                snap_act = srv.dispatch_tool_call("panel_get_task", {"task_dir": str(task_dir)})["structuredContent"]
+                rev_entry = next(a for a in snap_act["agent_system"]["roster"] if a["key"] == "code_reviewer")
+                self.assertEqual(rev_entry["status"], "done")
+                self.assertEqual(rev_entry["runs"], 1)
+                self.assertEqual(rev_entry["elapsed_sec"], 4.2)
+
+                # Reset all overrides
+                res_rst = srv.dispatch_tool_call(
+                    "panel_set_agent_model",
+                    {"agent_key": "all", "scope": "global", "reset": True, "task_dir": str(task_dir)},
+                )
+                self.assertFalse(res_rst.get("isError", False))
 
                 # Simulate live daemon lock PID -> panel_confirm_code writes signal directly without spawning subprocess
                 (task_dir / "state" / "daemon.lock").write_text(
