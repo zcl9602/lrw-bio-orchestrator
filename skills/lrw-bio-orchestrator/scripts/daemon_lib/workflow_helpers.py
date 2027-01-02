@@ -26,6 +26,12 @@ from .project_map import (
     resolve_project_map_path,
     update_project_map_on_pass,
 )
+from .provenance import (
+    collect_local_provenance_and_hashes,
+    format_provenance_readme_section,
+    is_file_older_than_run_start,
+    verify_archive_numbers_grounding,
+)
 from .state import parse_spec_header, save_watch_state
 
 if TYPE_CHECKING:
@@ -101,9 +107,19 @@ def build_deterministic_readme(
     audit_text: str,
     probe_text: str,
 ) -> None:
-    """由 Python 原样截取真实参数、核心执行命令、SHA256、作业句柄与审核员对账/归档摘要组装最终 README.md"""
+    """由 Python 原样截取真实参数、核心执行命令、SHA256、作业句柄、溯源账本与审核员对账/归档摘要组装最终 README.md"""
     notes, _ = parse_audit_sections(audit_text)
     scripts_digest = build_executed_scripts_digest(task_dir / "scripts", max_chars=9000)
+    state_dir = task_dir / "state"
+    spec_txt = read_text_utf8(task_dir / "01_spec.md", lossy=True) if (task_dir / "01_spec.md").is_file() else ""
+    smoke_txt = read_text_utf8(state_dir / "smoke_test.md", lossy=True) if (state_dir / "smoke_test.md").is_file() else ""
+    grounding = verify_archive_numbers_grounding(notes, [probe_text, spec_txt, smoke_txt, scripts_digest])
+    state_dir.mkdir(parents=True, exist_ok=True)
+    import json as _json
+    write_text_utf8_lf(state_dir / "number_grounding.json", _json.dumps(grounding, ensure_ascii=False, indent=2) + "\n")
+    if grounding.get("ungrounded"):
+        print(f"[归档数字溯源提示] 以下高精度数值未在探针摘要中直接检出，已标注于 README: {grounding['ungrounded']}", flush=True)
+    prov_section = format_provenance_readme_section(state_dir, grounding)
 
     file_listing = probe_text.split("=== 2.", 1)[0].strip()
     handle_desc = (
@@ -135,7 +151,8 @@ def build_deterministic_readme(
         f"{notes}\n\n"
         f"## 二、实际生效的参数与核心执行命令（Python 原样摘录）\n\n"
         f"{scripts_digest}\n\n"
-        f"## 三、产出文件物理清单\n\n```text\n{file_listing}\n```\n"
+        f"## 三、产出文件物理清单\n\n```text\n{file_listing}\n```\n\n"
+        f"{prov_section}\n"
     )
     write_text_utf8_lf(task_dir / "README.md", readme)
 
@@ -238,6 +255,10 @@ def collect_local_probe(work_dir: Path, probe_out: Path) -> None:
     all_files: list[Path] = []
     res_dir = work_dir / "results"
     has_results = res_dir.is_dir()
+    marker_file = work_dir / "logs" / "._run_start_marker"
+
+    def _stale_suffix(fp: Path) -> str:
+        return " [STALE_OLDER_THAN_RUN_START]" if is_file_older_than_run_start(fp, marker_file) else ""
 
     if work_dir.is_dir():
         for p in sorted(work_dir.rglob("*")):
@@ -262,14 +283,14 @@ def collect_local_probe(work_dir: Path, probe_out: Path) -> None:
             lines.append("(无顶层文件)")
         else:
             for p in top_res_files:
-                lines.append(f"{p.stat().st_size:>12} bytes | {p.relative_to(work_dir).as_posix()}")
+                lines.append(f"{p.stat().st_size:>12} bytes | {p.relative_to(work_dir).as_posix()}{_stale_suffix(p)}")
 
         lines.append("[非临时子目录交付文件 (maxdepth 2..4)]")
         if not sub_res_files:
             lines.append("(无非临时子目录文件)")
         else:
             for p in sub_res_files:
-                lines.append(f"{p.stat().st_size:>12} bytes | {p.relative_to(work_dir).as_posix()}")
+                lines.append(f"{p.stat().st_size:>12} bytes | {p.relative_to(work_dir).as_posix()}{_stale_suffix(p)}")
 
         temp_dirs: list[Path] = []
         for d in sorted(res_dir.rglob("*")):
@@ -431,7 +452,14 @@ def harvest_and_audit(
         save_watch_state(task_dir, watch)
 
         if target["backend"] == "local":
-            collect_local_probe(Path(receipt["work_dir"]), probe_file)
+            work_p = Path(receipt["work_dir"])
+            collect_local_probe(work_p, probe_file)
+            collect_local_provenance_and_hashes(
+                task_dir=task_dir,
+                work_dir=work_p,
+                state_dir=state_dir,
+                approved_sha256=str(watch.get("approved_sha256") or ""),
+            )
         else:
             assert bridge is not None
             fetch_remote_probe(bridge, receipt, probe_file)

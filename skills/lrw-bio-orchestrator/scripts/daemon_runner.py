@@ -42,6 +42,7 @@ from daemon_lib.commands import (
     cmd_workspaces,
 )
 from daemon_lib.core import (
+    DEFAULT_CODE_CONFIRM_TIMEOUT_SEC,
     DEFAULT_MAX_CO_PI_ROUNDS,
     DEFAULT_MAX_EXEC_RETRIES,
     DEFAULT_MAX_STATIC_REVIEWS,
@@ -56,9 +57,11 @@ from daemon_lib.core import (
 )
 from daemon_lib.env_probe import auto_probe_local_environment, auto_probe_lrw_environment
 from daemon_lib.mcp_bridge import LrwMcpBridge
+from daemon_lib.recon_brief import cmd_brief, cmd_recon
 from daemon_lib.state import resolve_server_doc_path
 from daemon_lib.updater import cmd_update, maybe_notify_plugin_update
 from daemon_lib.viz import cmd_learn_viz, run_visual_designer_workflow
+from daemon_lib.walkthrough import cmd_confirm_code
 from daemon_lib.workflow import execute_workflow
 
 
@@ -113,6 +116,8 @@ def add_execution_override_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--skip-architect", action="store_true", help="已有手写 01_spec.md 时直接跳过架构师立项")
     p.add_argument("--no-co-pi", action="store_true", help="跳过阶段二方法蓝图的 Co-PI 异构红队预审（默认开启）")
     p.add_argument("--max-co-pi-rounds", type=int, default=DEFAULT_MAX_CO_PI_ROUNDS, help=f"阶段二方法蓝图 Architect↔Co-PI 最大互审轮数 (默认 {DEFAULT_MAX_CO_PI_ROUNDS}，无硬伤立即早停)")
+    p.add_argument("--pause-on-walkthrough", action="store_true", help="工程师产出代码走查 01b_code_walkthrough.md 后暂停退出，供主对话展示并配合 10 分钟计时器确认")
+    p.add_argument("--confirm-timeout", type=float, default=DEFAULT_CODE_CONFIRM_TIMEOUT_SEC, help=f"工程师代码方案等待用户审核超时秒数 (默认 {DEFAULT_CODE_CONFIRM_TIMEOUT_SEC}s 即 10 min，无响应自动由架构师审核确认)")
     p.add_argument("--poll-interval", type=int, default=None, help="状态轮询间隔秒数 (默认本地 10s，远程 60s)")
     p.add_argument("--max-exec-retries", type=int, default=DEFAULT_MAX_EXEC_RETRIES, help="最大运行/结果打回重试轮数 (默认 3)")
     p.add_argument("--max-static-reviews", type=int, default=DEFAULT_MAX_STATIC_REVIEWS, help="单轮提交前最大静态审核打回次数 (默认 4)")
@@ -191,6 +196,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cp.add_argument("task_dir", help="包含 01_method_draft.md 的任务目录路径")
     add_execution_override_flags(p_cp)
 
+    p_rc = sub.add_parser("recon", help="委托生信工程师（Helium Medium）前置只读探查未知目录、原样表头与 ID 编码特征并写入 state/data_recon.md")
+    add_common_flags(p_rc, suppress_defaults=True)
+    p_rc.add_argument("task_dir", help="任务目录路径（将生成 state/data_recon.md 供架构师与工程师共享）")
+    p_rc.add_argument("--backend", choices=["auto", "local", "lrw"], default="auto", help="探测目标: local / lrw / auto")
+    p_rc.add_argument("--workspace", default=None, help="远程 lrworkspace 工作区名称或 UUID")
+    p_rc.add_argument("--paths", default="", help="需探查的目录或文件路径（逗号分隔；留空自动从 00_request.md 提取）")
+    p_rc.add_argument("-q", "--question", default="", help="需工程师重点核实的字段/样本/ID问题")
+
+    p_cc = sub.add_parser("confirm-code", help="确认工程师代码走查 01b_code_walkthrough.md、提出修改要求或满 10 分钟触发架构师代审")
+    add_common_flags(p_cc, suppress_defaults=True)
+    p_cc.add_argument("task_dir", help="处于 WAITING_CODE_CONFIRM 状态的任务目录路径")
+    p_cc.add_argument("--approve", action="store_true", help="确认通过当前代码方案并锁定对应脚本 SHA256")
+    p_cc.add_argument("-m", "--message", default="", help="对代码方案的修改意见（打回工程师按增量调整）")
+    p_cc.add_argument("--architect-auto", action="store_true", help="满 10 分钟无用户响应时触发架构师自动对照 01_spec.md 审核确认")
+    p_cc.add_argument("--resume", action="store_true", help="记录确认结果后立即自动续跑审码与执行闭环")
+    add_execution_override_flags(p_cc)
+
+    p_br = sub.add_parser("brief", help="使用独立轻量 Helium Low (~3k tokens) 总结当前已产出的实质分析结果与发现（替代高消耗 /btw）")
+    add_common_flags(p_br, suppress_defaults=True)
+    p_br.add_argument("task_dir", help="任务目录路径")
+    p_br.add_argument("--workspace", default=None, help="可选：远程 lrworkspace 工作区名称或 UUID")
+    p_br.add_argument("-q", "--question", default="", help="可选：希望重点总结的问题或指标")
+    p_br.add_argument("--brief-model", default="helium", help="总结模型（默认 helium low 档位）")
+    p_br.add_argument("--no-login", action="store_true", help="缺少密码会话时不弹窗登录，仅基于本地已归档/探针总结")
+
     p_deb = sub.add_parser("debate", help="回应或反驳架构师的立项质疑，支持多轮学术争辩直至达成共识或签署风险放行")
     add_common_flags(p_deb, suppress_defaults=True)
     p_deb.add_argument("task_dir", help="处于 DEBATING / NEED_HUMAN 状态的任务目录")
@@ -221,7 +251,11 @@ def main() -> None:
     configure_stdio_utf8()
     # 兼容旧习惯 `python daemon_runner.py tasks/xxx`（未写子命令且首参是目录时自动视为 run）
     argv = sys.argv[1:]
-    known_subcmds = {"workspaces", "init", "run", "resume", "status", "cancel", "watch-array", "probe-env", "co-pi", "debate", "viz", "learn-viz", "update", "-h", "--help"}
+    known_subcmds = {
+        "workspaces", "init", "run", "resume", "status", "cancel", "watch-array",
+        "probe-env", "co-pi", "recon", "confirm-code", "brief", "debate", "viz", "learn-viz", "update",
+        "-h", "--help",
+    }
     if argv and argv[0] not in known_subcmds and not argv[0].startswith("-") and Path(argv[0]).exists():
         argv = ["run", *argv]
 
@@ -269,6 +303,12 @@ def main() -> None:
                 auto_probe_lrw_environment(bridge, winfo, doc_p, extra_tools=etools, extra_paths=epaths)
     elif args.subcmd == "co-pi":
         cmd_co_pi(args)
+    elif args.subcmd == "recon":
+        cmd_recon(args)
+    elif args.subcmd == "confirm-code":
+        cmd_confirm_code(args)
+    elif args.subcmd == "brief":
+        cmd_brief(args)
     elif args.subcmd == "debate":
         cmd_debate(args)
     elif args.subcmd == "viz":

@@ -14,10 +14,12 @@
 
 1. **先讨论再定稿 + 异构 Co-PI 红队预审（`bio-architect` + `bio-co-pi`）**
    不直接写代码。先由 `bio-architect`（`Neon High`）和你核对分析目标、数据前提、哪些暂时不做；进入阶段二写出方法蓝图初稿（`01_method_draft.md`）后、交给你审阅前，默认会先由不同底座的红队 `bio-co-pi`（`Helium XHigh`）做最多 3 轮增量预审——先定清问题类型、拆开看“科学价值”和“证据边界”，再查思考盲区、统计/对照/泄漏硬伤、判别力与更低成本先验检查、是否漏接 `PROJECT_MAP.md` 里的历史未决问题以及“暂不做”和停止条件（Co-PI 严控在 100 行以内，无硬伤第 1 轮直接早停；中间轮次架构师只给局部补丁不重写全文）。收敛后的蓝图（连同 Co-PI 的预审结论与残留分歧）落盘到 `01_method_draft.md`，写清输入输出表、每步用什么软件或脚本、关键参数为什么这么定、预期命令长什么样。等你确认后定稿为 `01_spec.md`；多阶段长任务会按阶段拆开，跑完一段验收通过再定下一段（如遇简单任务需要跳过 Co-PI，可显式传 `--no-co-pi` 或在对话中说明）。
-2. **写脚本 + 真实环境小数据试跑（`bio-engineer`）**
-   按 `01_spec.md` 写直白平铺的脚本（路径、软件、线程和阈值统一写在文件开头），不支持 `conda activate` 或乱猜路径。提交审码前，先在目标运行环境用极小数据跑通 `smoke_test`，确认路径、表头、ID 匹配和输出格式没问题；冒烟自修与正式审码独立计数，不会因为小拼写把审码名额耗光。
-3. **换模型审代码 + 锁哈希（`bio-code-reviewer`）**
-   用不同底座的模型单独读代码（默认 `Neon Medium` 省额度提速，仅在运行重修或静态审码第 3 轮起自动升 `Neon High`），重点查 0/1-based 坐标错位、静默吞错、脚本规范，以及假并发、线程风暴、明显 I/O 浪费这类性能问题。返工轮次自动按 diff 增量复审、跨档位复用热会话；通过后计算 `scripts/` 的 SHA256 上锁，上集群运行前还会再校验一次，确保跑的代码和审过的一致。
+2. **前置数据探路 + 写脚本 + 代码代表性走查确认（`bio-engineer`）**
+   如果上游目录里有哪些文件、压缩包表头长什么样、基因 ID 带不带版本号还不清楚，可以先用 `recon` 让工程师（`Helium Medium`）只读摸清路径与表头写入 `state/data_recon.md`，供架构师定方案和后续写码共用（共享同一家族热缓存）。`01_spec.md` 定稿后，工程师按实验记录本风格写平铺脚本，先在目标真实环境拿极小数据跑通 `smoke_test`，再输出代码方案走查 `01b_code_walkthrough.md`（展示每步逻辑与核心代表性代码片段，末尾固定提示“等待用户审核，10 min无用户，则由架构师审核确认并开展后续工作”）：
+   - 审核员纠错或你要求调整后，**已经确认并固定 SHA256 的未改动脚本不会重复展示**，只增量展示本次修改的部分；
+   - 每次执行前都会等待你确认，若 10 分钟内没有人工操作，会自动转由总架构师对照 `01_spec.md` 审核确认后继续推进，长任务挂机也不会卡死。
+3. **换模型审代码 + 五道可重复性硬锁（`bio-code-reviewer` + `provenance`）**
+   用不同底座的模型单独读代码（默认 `Neon Medium` 省额度提速，仅在运行重修或静态审码第 3 轮起自动升 `Neon High`），不仅查语法、坐标错位、吞错和并发性能，还会核对代码逻辑有没有静默扭曲 `01_spec.md` 的生物学语义。通过后计算 `scripts/` 的 SHA256 上锁（普通任务与 `array` 作业阵列在计算节点启动前都会再次校验脚本 SHA256，阵列默认固定 `shuffle_seed=42` 并注入 `PYTHONHASHSEED=42`）；运行完成后自动记录启动时间戳防旧文件冒充、软件实测版本号、输入输出文件指纹（`state/provenance.json` + `state/results_sha256.tsv`，后续画图还会复核结果哈希防误改）以及归档数字溯源校验。
 4. **后台守着跑 + 结果验收与对账（`daemon_runner.py` + `bio-result-auditor`）**
    提交任务后由 Python 守护进程在后台盯状态，**等待运行期间不消耗模型额度**，并自带同目录防双开锁、RPC 超时保护和网络抖动重试。任务结束后自动抽检产出目录、`.gz` 完整性、表格行数分布与关键交付文件，再由结果审核员核验：
    - 发现是代码问题（缺文件、空表、ID 没对上）就自动打回重修；
@@ -82,11 +84,16 @@ runner="skills/lrw-bio-orchestrator/scripts/daemon_runner.py"
 # 查看本机环境、AGY 共享服务状态与已注册的远程工作区
 python -u "$runner" workspaces
 
-# 可选起手工具：零 Token 一次拿齐精简环境索引与 PROJECT_MAP.md（省略任务目录时纯只读）
+# 可选起手与数据探路：零 Token 拿环境索引（init），或让工程师前置摸清未知目录与表头（recon）
 python -u "$runner" init [task_dir] --backend lrw --workspace <ws_name>
+python -u "$runner" recon <task_dir> --backend lrw --workspace <ws_name> --paths /share/data/raw_dir
 
-# 已有定稿 01_spec.md 时，直接启动守护闭环（提交后持续监控直至验收归档）
+# 已有定稿 01_spec.md 时启动闭环；确认工程师代码走查（10 min 无响应会自动转架构师代审）
 python -u "$runner" run <task_dir> --skip-architect --backend lrw --workspace <ws_name>
+python -u "$runner" confirm-code <task_dir> --approve
+
+# 想随时看一眼人话版 Agent 实质结果总结（独立 Helium Low ~3k tokens，不用在主对话或 /btw 烧大上下文）
+python -u "$runner" brief <task_dir> --workspace <ws_name>
 
 # 提交 Slurm/PBS 并行作业阵列（读取 scripts/commands.txt；默认不传 --mem / --time-limit，按需显式指定）
 python -u "$runner" run <task_dir> --skip-architect --backend lrw --workspace <ws_name> --lrw-route array --cpu 24 --maxcpu 192

@@ -30,6 +30,7 @@ from .core import (
     write_text_utf8_lf,
 )
 from .mcp_bridge import LrwMcpBridge
+from .provenance import verify_results_immutability_after_viz
 from .state import (
     _filter_batch_options,
     build_effective_target,
@@ -244,6 +245,11 @@ def run_visual_designer_workflow(
                         dst_fig.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(fig, dst_fig)
                 print(f"[美工出图完成] 多方案图表与底层绘图数据已归档至: {viz_notes_out.parent}")
+                verify_results_immutability_after_viz(
+                    task_dir=task_dir,
+                    target=target,
+                    state_dir=task_dir / "state",
+                )
     else:
         own_bridge = False
         if bridge is None:
@@ -387,6 +393,13 @@ def run_visual_designer_workflow(
                     print(f"[远程美工出图并回传完成] 已拉回 {downloaded} 个文件至本地: {viz_notes_out.parent}")
                 else:
                     print(f"[远程美工告警] 未检测到可拉回的图表文件（v_rc={v_rc}），请核查远端 {rel_dir}/results/figures/")
+                verify_results_immutability_after_viz(
+                    task_dir=task_dir,
+                    target=target,
+                    state_dir=task_dir / "state",
+                    bridge=bridge,
+                    ws_info=ws_info,
+                )
         finally:
             if own_bridge and bridge is not None:
                 bridge.close()

@@ -45,7 +45,7 @@ def read_first_status_line(md_file: Path) -> str:
         return ""
     for ln in md_file.read_text(encoding="utf-8-sig").splitlines():
         s = ln.strip().lstrip("#>- ").strip().strip("`*")
-        if s.startswith(("STATUS:", "NEED_HUMAN:", "NEED_DEBATE:", "NEED_ENV_PROBE")):
+        if s.startswith(("STATUS:", "NEED_HUMAN:", "NEED_DEBATE:", "NEED_ENV_PROBE", "NEED_DATA_RECON")):
             return s
     return ""
 

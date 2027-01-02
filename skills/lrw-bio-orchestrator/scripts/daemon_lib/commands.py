@@ -47,6 +47,7 @@ from .project_map import (
     sync_method_draft_file,
     update_project_map_on_start,
 )
+from .recon_brief import load_data_recon_block
 from .state import (
     _normalize_commands_relpath,
     calc_scripts_sha256,
@@ -105,7 +106,8 @@ def cmd_debate(args: argparse.Namespace) -> None:
     spec_file.unlink(missing_ok=True)
     project_map_path = resolve_project_map_path(task_dir, explicit_path=getattr(args, "project_map", None))
     pm_excerpt = load_project_map_excerpt(project_map_path)
-    pm_block = f"\n\n{pm_excerpt}" if pm_excerpt else ""
+    recon_txt = load_data_recon_block(task_dir)
+    pm_block = "".join(f"\n\n{blk}" for blk in (pm_excerpt, recon_txt) if blk)
     debate_note = (
         "研究者已显式传入 --force-accept-risk 签署风险知情放行：请停止阻断，输出正式 `01_spec.md`，但必须在第 1 节原样保留【架构师异议与强行放行风险备案】，绝不粉饰潜在统计或生物学缺陷。\n"
         if args.force_accept_risk
@@ -718,7 +720,8 @@ def cmd_co_pi(args: argparse.Namespace) -> None:
 
     project_map_path = resolve_project_map_path(task_dir, explicit_path=getattr(args, "project_map", None))
     pm_excerpt = load_project_map_excerpt(project_map_path)
-    pm_block = f"\n\n{pm_excerpt}" if pm_excerpt else ""
+    recon_txt = load_data_recon_block(task_dir)
+    pm_block = "".join(f"\n\n{blk}" for blk in (pm_excerpt, recon_txt) if blk)
 
     final_draft, meta = run_co_pi_blueprint_review(
         task_dir=task_dir,

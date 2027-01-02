@@ -58,6 +58,7 @@ mkdir -p "$TASK_ROOT/smoke_test/outputs"
 
 export PYTHONUTF8=1
 export PYTHONIOENCODING=utf-8
+export PYTHONHASHSEED="${PYTHONHASHSEED:-42}"
 case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
     *UTF-8*|*utf8*|*UTF8*) ;;
     *)

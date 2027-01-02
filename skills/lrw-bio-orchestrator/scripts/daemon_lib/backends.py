@@ -19,6 +19,12 @@ from .core import (
     read_text_utf8,
     write_text_utf8_lf,
 )
+from .provenance import (
+    build_array_guard_sh,
+    build_remote_provenance_sh,
+    fetch_remote_provenance_files,
+    wrap_array_commands_with_guard,
+)
 from .state import (
     _filter_batch_options,
     _normalize_commands_relpath,
@@ -42,7 +48,11 @@ def find_local_entry_script(scripts_dir: Path) -> tuple[str, Path] | None:
     return None
 
 
-def build_remote_daemon_entry_sh(per_file_sha256: dict[str, str], entry_sh_text: str) -> str:
+def build_remote_daemon_entry_sh(
+    per_file_sha256: dict[str, str],
+    entry_sh_text: str,
+    approved_sha256: str = "",
+) -> str:
     """
     构建上传到远端 <work_subdir>/._daemon_entry.sh 的零依赖包装器（无 /dev/fd 进程替换依赖，兼容受限 HPC 节点与容器）：
     1. 远端计算节点二次核验 scripts/* 的 SHA256；
@@ -80,9 +90,10 @@ TASK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$TASK_ROOT" || exit 76
 mkdir -p "$TASK_ROOT/logs" "$TASK_ROOT/results"
 
-# 0. 跨平台字符编码保护：仅在目标节点已安装对应 locale 时启用 UTF-8，避免 LC_ALL=C 下 cut/sort/python 中文异常
+# 0. 跨平台字符编码保护与确定性哈希种子：仅在目标节点已安装对应 locale 时启用 UTF-8
 export PYTHONUTF8=1
 export PYTHONIOENCODING=utf-8
+export PYTHONHASHSEED="${PYTHONHASHSEED:-42}"
 case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
     *UTF-8*|*utf8*|*UTF8*) ;;
     *)
@@ -106,7 +117,10 @@ LC_ALL=C awk 'NR==1{sub(/^\357\273\277/,"")} {sub(/\r$/,""); print}' "$TASK_ROOT
 bash -n "$TASK_ROOT/scripts/._run_lf.sh" || { rm -f "$TASK_ROOT/scripts/._run_lf.sh"; exit 78; }
 __CHECKS_BLOCK__
 
-# 3. 同步重定向执行主脚本（零 /dev/fd 进程替换依赖，避免 HPC 容器或受限节点报错与 tee 竞态）
+# 3. 记录启动时间戳基线（拦截历史旧文件冒充新产出）并同步重定向执行主脚本
+_run_started_iso="$(date -Iseconds 2>/dev/null || date)"
+printf '%s\n' "$_run_started_iso" > "$TASK_ROOT/logs/._run_start_marker"
+sleep 1
 bash "$TASK_ROOT/scripts/._run_lf.sh" >"$TASK_ROOT/logs/run.out" 2>"$TASK_ROOT/logs/run.err"
 run_rc=$?
 rm -f "$TASK_ROOT/scripts/._run_lf.sh"
@@ -127,7 +141,11 @@ if [ "$run_rc" -eq 0 ]; then
         else
             while IFS= read -r tf; do
                 [ -z "$tf" ] && continue
-                ls -lh "$tf" 2>/dev/null
+                _stale_tag=""
+                if [ -f "$TASK_ROOT/logs/._run_start_marker" ] && [ ! "$tf" -newer "$TASK_ROOT/logs/._run_start_marker" ]; then
+                    _stale_tag=" [STALE_OLDER_THAN_RUN_START]"
+                fi
+                echo "$(ls -lh "$tf" 2>/dev/null)${_stale_tag}"
             done < "$top_list"
         fi
         rm -f "$top_list"
@@ -140,7 +158,11 @@ if [ "$run_rc" -eq 0 ]; then
         else
             while IFS= read -r sf; do
                 [ -z "$sf" ] && continue
-                ls -lh "$sf" 2>/dev/null
+                _stale_tag=""
+                if [ -f "$TASK_ROOT/logs/._run_start_marker" ] && [ ! "$sf" -newer "$TASK_ROOT/logs/._run_start_marker" ]; then
+                    _stale_tag=" [STALE_OLDER_THAN_RUN_START]"
+                fi
+                echo "$(ls -lh "$sf" 2>/dev/null)${_stale_tag}"
             done < "$sub_list"
         fi
         rm -f "$sub_list"
@@ -287,11 +309,17 @@ if [ "$run_rc" -eq 0 ]; then
     fi
     rm -f "$nt_list"
 } > "$TASK_ROOT/logs/probe_summary.txt" 2>&1
+__PROVENANCE_BLOCK__
 fi
 
 exit "$run_rc"
 """
-    return tpl.replace("__SHA_BLOCK__", sha_block).replace("__CHECKS_BLOCK__", checks_block)
+    prov_block = build_remote_provenance_sh(approved_sha256, entry_sh_text)
+    return (
+        tpl.replace("__SHA_BLOCK__", sha_block)
+        .replace("__CHECKS_BLOCK__", checks_block)
+        .replace("__PROVENANCE_BLOCK__", prov_block)
+    )
 
 
 def upload_scripts_tree(bridge: LrwMcpBridge, ws_id: str, rel_dir: str, scripts_dir: Path) -> None:
@@ -343,15 +371,18 @@ def launch_local_job(task_dir: Path, target: dict[str, Any]) -> dict[str, Any]:
         inner_cmd = [bash_bin, str(entry_path.resolve())]
 
     runner_code = (
-        "import os, subprocess, sys, pathlib\n"
+        "import os, subprocess, sys, time, pathlib\n"
         f"cmd = {inner_cmd!r}\n"
         f"cwd = {str(work_dir)!r}\n"
         f"out_p = pathlib.Path({str(out_log)!r})\n"
         f"err_p = pathlib.Path({str(err_log)!r})\n"
         f"rc_p = pathlib.Path({str(exit_file)!r})\n"
+        f"marker_p = pathlib.Path({str(logs_dir / '._run_start_marker')!r})\n"
+        "marker_p.write_text(f'{time.time():.6f}\\n', encoding='utf-8')\n"
         "env = dict(os.environ)\n"
         "env['PYTHONUTF8'] = '1'\n"
         "env['PYTHONIOENCODING'] = 'utf-8'\n"
+        "env.setdefault('PYTHONHASHSEED', '42')\n"
         "with out_p.open('wb') as fo, err_p.open('wb') as fe:\n"
         "    rc = subprocess.call(cmd, cwd=cwd, env=env, stdout=fo, stderr=fe)\n"
         "tmp = rc_p.with_suffix('.tmp')\n"
@@ -442,9 +473,10 @@ def launch_lrw_job(
     # 1. 逐文件原子上传 scripts/*
     upload_scripts_tree(bridge, ws_id, rel_dir, scripts_dir)
 
-    # 2. 生成并上传带远端 SHA256 复核 + 实地路径预检 + 完成自动探针的包装入口 ._daemon_entry.sh
+    # 2. 生成并上传带远端 SHA256 复核 + 实地路径预检 + 完成自动探针与溯源账本的包装入口 ._daemon_entry.sh
     run_sh_text = (scripts_dir / "run.sh").read_text(encoding="utf-8-sig")
-    wrapper_sh = build_remote_daemon_entry_sh(per_file_sha256, run_sh_text)
+    approved_sha = str((watch or {}).get("approved_sha256") or "")
+    wrapper_sh = build_remote_daemon_entry_sh(per_file_sha256, run_sh_text, approved_sha256=approved_sha)
     bridge.call_tool(
         "workspace_write_file",
         {
@@ -555,17 +587,30 @@ def launch_lrw_array_job(
     if not cmd_lines:
         raise RuntimeError(f"scripts/{cmd_rel} 过滤空行与注释后为空，拒绝提交空阵列。")
 
-    # 1. 逐文件上传 scripts/*（保留 SHA256 一致性校验）
+    # 1. 逐文件上传 scripts/* 并上传阵列子任务 SHA256 锁校验脚本 ._array_guard.sh
     upload_scripts_tree(bridge, ws_id, rel_dir, scripts_dir)
+    guard_sh = build_array_guard_sh(per_file_sha256)
+    bridge.call_tool(
+        "workspace_write_file",
+        {
+            "workspace_id": ws_id,
+            "relative_path": f"{rel_dir}/._array_guard.sh",
+            "content": guard_sh,
+            "transport": "auto",
+            "timeout_sec": 120,
+        },
+    )
+    guarded_cmds = wrap_array_commands_with_guard(cmd_lines)
 
-    # 2. 构建符合 workspace_submit schema 的 batch 参数并正式提交
+    # 2. 构建符合 workspace_submit schema 的 batch 参数（默认固定 shuffle_seed=42 保证子任务编号可复现）并正式提交
     batch = _filter_batch_options(target.get("batch"))
     batch.setdefault("jobname", derive_default_jobname(task_dir, scheduler=ws_info.get("scheduler")))
+    batch.setdefault("shuffle_seed", 42)
 
     submit_args: dict[str, Any] = {
         "workspace_id": ws_id,
         "working_dir": rel_dir,
-        "commands_text": "\n".join(cmd_lines) + "\n",
+        "commands_text": "\n".join(guarded_cmds) + "\n",
         "batch": batch,
         "submit": True,
         "timeout_sec": 300,
@@ -733,6 +778,7 @@ def fetch_remote_probe(bridge: LrwMcpBridge, receipt: dict[str, Any], probe_out:
             content = res.get("content", "")
             if content.strip():
                 write_text_utf8_lf(probe_out, content)
+                fetch_remote_provenance_files(bridge, receipt, probe_out.parent)
                 return
     except Exception:
         if receipt.get("handle_type") != "scheduler_array":

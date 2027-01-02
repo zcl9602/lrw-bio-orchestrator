@@ -74,6 +74,9 @@ DEFAULT_SESSION_MAX_TURNS = int(os.environ.get("AGY_SESSION_MAX_TURNS", "6"))  #
 DEFAULT_AGY_TURN_TIMEOUT_SEC = int(os.environ.get("AGY_TURN_TIMEOUT_SEC", "1800"))  # 单次 AGY CLI 轮次超时保护（默认 30 分钟）
 
 
+DEFAULT_CODE_CONFIRM_TIMEOUT_SEC = int(os.environ.get("LRW_CODE_CONFIRM_TIMEOUT_SEC", "600"))  # 工程师代码走查默认等待用户 10 分钟，超时转架构师自动审核
+
+
 SCRIPT_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -92,10 +95,11 @@ def configure_stdio_utf8() -> None:
 
 
 def utf8_child_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
-    """为子进程注入跨平台 UTF-8 环境变量（Windows Python 强制 UTF-8 mode，不破坏非 Python 程序）"""
+    """为子进程注入跨平台 UTF-8 与确定性哈希种子环境变量（不破坏非 Python 程序）"""
     env = dict(os.environ if base_env is None else base_env)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    env.setdefault("PYTHONHASHSEED", "42")
     return env
 
 
