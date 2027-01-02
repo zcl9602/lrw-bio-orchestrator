@@ -406,7 +406,7 @@ class TestBioPanelMcpApp(unittest.TestCase):
         entry_meta = by_name["open_bio_panel"]["_meta"]
         self.assertEqual(entry_meta["ui"]["resourceUri"], "ui://lrw-bio/panel.html")
         ep_types = {ep["type"] for ep in entry_meta["com.google.antigravity/ui"]["entrypoints"]}
-        self.assertEqual(ep_types, {"aux_pane", "global"})
+        self.assertEqual(ep_types, {"aux_pane"})
 
         # All 6 interactive action tools must be strictly app-only (0 model context tokens)
         for app_tool in (
@@ -414,8 +414,8 @@ class TestBioPanelMcpApp(unittest.TestCase):
             "panel_get_task",
             "panel_run_brief",
             "panel_confirm_code",
-            "panel_add_root",
             "panel_set_agent_model",
+            "panel_open_html_report",
         ):
             self.assertEqual(by_name[app_tool]["_meta"]["ui"]["visibility"], ["app"])
 
@@ -524,6 +524,119 @@ class TestBioPanelMcpApp(unittest.TestCase):
                 sig_p = task_dir / "state" / walkthrough.CONFIRM_RESPONSE_FILENAME
                 self.assertTrue(sig_p.is_file())
                 self.assertEqual(json.loads(sig_p.read_text(encoding="utf-8"))["action"], "approve")
+
+    def test_session_strict_isolation_master_detail_copi_and_three_views(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            reg_file = root / "registry.json"
+            ag_cfg_file = root / "agent_models.json"
+            brain_dir = root / "brain"
+
+            # Conversation Alpha owns a 2-stage project (01_qc completed with present-html, 02_deg running on server)
+            proj_a = root / "proj_alpha"
+            t_a1 = proj_a / "01_qc_curation"
+            t_a2 = proj_a / "02_deg_model"
+            for t in (t_a1, t_a2):
+                (t / "scripts").mkdir(parents=True)
+                (t / "state").mkdir(parents=True)
+            (proj_a / "PROJECT_MAP.md").write_text(
+                "# 项目全局地图\n## 1. 核心科学问题与总体目标\n解析跨物种顺反调控分化机制。\n",
+                encoding="utf-8",
+            )
+            (proj_a / "docs").mkdir()
+            (proj_a / "docs" / "final_present.html").write_text("<!doctype html><html><body>Report</body></html>", encoding="utf-8")
+
+            (t_a1 / "01_spec.md").write_text("- BACKEND: lrw\n- WORKSPACE: clusterA\n## 1. Goal\n完成样本质控清洗。\n", encoding="utf-8")
+            (t_a1 / "scripts" / "run.sh").write_text('#!/usr/bin/env bash\n# 过滤低质量样本并输出质控矩阵\npython3 scripts/filter.py --min-reads 1000\n', encoding="utf-8")
+            (t_a1 / "README.md").write_text("# 阶段 01 归档结论\n共保留 48 个高质量样本，中位测序深度 42.5M。\n", encoding="utf-8")
+
+            (t_a2 / "01_spec.md").write_text("- BACKEND: lrw\n- WORKSPACE: clusterA\n## 1. Goal\n拟合顺反表达模型。\n", encoding="utf-8")
+            (t_a2 / "scripts" / "run.sh").write_text("#!/usr/bin/env bash\nRscript scripts/fit_cistrans.R\n", encoding="utf-8")
+
+            # Conversation Beta owns an unrelated project (must NEVER leak into Conversation Alpha)
+            proj_b = root / "proj_beta"
+            t_b1 = proj_b / "01_other_project"
+            (t_b1 / "state").mkdir(parents=True)
+            (t_b1 / "01_spec.md").write_text("- BACKEND: local\n## 1. Goal\n另一个无关会话项目。\n", encoding="utf-8")
+
+            # Simulate brain/<cid>/.system_generated/logs/transcript.jsonl for active zero-token discovery
+            tr_a = brain_dir / "conv-alpha" / ".system_generated" / "logs" / "transcript.jsonl"
+            tr_a.parent.mkdir(parents=True)
+            tr_a.write_text(
+                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"启动 {t_a1.as_posix()}"}) + "\n",
+                encoding="utf-8",
+            )
+            tr_b = brain_dir / "conv-beta" / ".system_generated" / "logs" / "transcript.jsonl"
+            tr_b.parent.mkdir(parents=True)
+            tr_b.write_text(
+                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"启动 {t_b1.as_posix()}"}) + "\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(
+                "os.environ",
+                {
+                    "LRW_BIO_TASK_REGISTRY": str(reg_file),
+                    "LRW_BIO_AGENT_CONFIG": str(ag_cfg_file),
+                    "LRW_BIO_BRAIN_DIR": str(brain_dir),
+                    "ANTIGRAVITY_ROOT_CONVERSATION_ID": "",
+                    "ANTIGRAVITY_CONVERSATION_ID": "",
+                },
+                clear=False,
+            ):
+                # Register Beta task under conv-beta
+                with mock.patch.dict("os.environ", {"ANTIGRAVITY_ROOT_CONVERSATION_ID": "conv-beta"}, clear=False):
+                    state.save_watch_state(t_b1, {"phase": "COMPLETED", "attempt": 1})
+
+                # Update Alpha task states (t_a1 completed, t_a2 running on server without explicit co_pi_review dict)
+                with mock.patch.dict("os.environ", {"ANTIGRAVITY_ROOT_CONVERSATION_ID": "conv-alpha"}, clear=False):
+                    state.save_watch_state(t_a1, {"phase": "COMPLETED", "attempt": 1, "approved_sha256": "abc1234567890"})
+                    state.save_watch_state(
+                        t_a2,
+                        {
+                            "phase": "RUNNING",
+                            "attempt": 1,
+                            "target": {"backend": "lrw", "workspace": "clusterA"},
+                            "receipt": {"backend": "lrw", "workspace_name": "clusterA", "job_id": "990123"},
+                        },
+                    )
+
+                srv = bio_panel_mcp.BioPanelMcpServer(data_dir=root / "pdata")
+
+                # Querying conv-alpha actively discovers ONLY proj_alpha's 2 stage tasks in stage order (总-分), zero Beta leakage
+                snap_a = srv.dispatch_tool_call("panel_list_tasks", {"conversation_id": "conv-alpha"})["structuredContent"]
+                self.assertEqual(snap_a["conversation_id"], "conv-alpha")
+                self.assertEqual([x["name"] for x in snap_a["tasks"]], ["01_qc_curation", "02_deg_model"])
+                self.assertEqual(snap_a["overview"]["counts"]["total"], 2)
+                self.assertEqual(snap_a["overview"]["counts"]["completed"], 1)
+                self.assertEqual(snap_a["overview"]["counts"]["running"], 1)
+                self.assertIn("顺反调控", snap_a["overview"]["scientific_goal"])
+
+                # Server sticker highlights active running job on t_a2 and Co-PI shows completed ✓
+                self.assertTrue(snap_a["server_activity"]["is_running"])
+                self.assertEqual(snap_a["server_activity"]["target_task_name"], "02_deg_model")
+                self.assertTrue(all(x["co_pi_done"] for x in snap_a["tasks"]))
+
+                # Clicking t_a1 inspects Code View (representative commands) & Result View (README + present-html)
+                det_a1 = srv.dispatch_tool_call(
+                    "panel_get_task",
+                    {"conversation_id": "conv-alpha", "task_dir": str(t_a1)},
+                )["structuredContent"]["selected"]
+                self.assertIn("filter.py --min-reads 1000", det_a1["code_view"]["representative_commands"])
+                self.assertTrue(det_a1["result_view"]["ready"])
+                self.assertIn("48 个高质量样本", det_a1["result_view"]["conclusion_md"])
+                self.assertEqual(det_a1["result_view"]["present_html_files"][0]["label"], "final_present.html")
+
+                # Cross-session security: conv-beta cannot open conv-alpha's HTML report
+                cross_html = srv.dispatch_tool_call(
+                    "panel_open_html_report",
+                    {"conversation_id": "conv-beta", "path": str(proj_a / "docs" / "final_present.html")},
+                )
+                self.assertTrue(cross_html.get("isError", False))
+
+                # Querying conv-beta ONLY returns proj_beta's task
+                snap_b = srv.dispatch_tool_call("panel_list_tasks", {"conversation_id": "conv-beta"})["structuredContent"]
+                self.assertEqual([x["name"] for x in snap_b["tasks"]], ["01_other_project"])
 
 
 if __name__ == "__main__":

@@ -22,16 +22,16 @@ description: >-
 - **每个子代理主动发摘要**：凡是作为对话内 subagent 运行且持有 `send_message` 工具的角色，在对外沟通、传递信息或阶段交接时，都要给主对话发 1～3 行简短摘要（正常：`[摘要] <角色> → <下一步>: <关键状态>`；异常/质疑/阻断/失败：`[异常] <角色>: <问题与证据>`）。
 - **主界面只处理异常**：收到正常 `[摘要]` **无需处理**（不调用额外工具、不做二次核验、不复述展开，继续被动等待即可）；**只有返回 `[异常]`**（或 `STATUS: DEBATE`、`NEED_ENV_PROBE`、`RETRY_CODE`、`ESCALATE_*`、非零报错、数据异常）时才介入处理。
 - **禁定时轮询**：严禁循环 `sleep`、反复调用 `status` / `manage_task`，也**不要用 `schedule` 设置 1 小时或其他定时查询**；后台 `daemon_runner.py` 持续零 Token 监控，主界面只被动等待完成回执或子代理 `[摘要]` / `[异常]`。
-- **长间隔 / 缓存过期省额度规则（优先用 `LRW Bio` 侧边栏面板或 `@旧会话` 轻载衔接）**：
-  - Prompt 缓存约 **1 小时**后失效；远程任务长跑期间**切勿在已膨胀（>100k）的主对话或 `/btw` 里追问进展/结果**——推荐直接在右侧边栏 `+` 菜单或左侧全局栏点开 **`LRW Bio` 面板**（零上下文占用的 MCP App：一键点「生成结果总结」由 `Helium Low` ~3k tokens 汇总实质发现，也可直接在面板内看 10 分钟倒计时并点「确认方案并执行 / 打回修改」），或在终端运行 `python -u daemon_runner.py brief <任务目录>`。
-  - 间隔超过约 1 小时后需要推进下一阶段、复盘或继续讨论时，**直接新开一个干净对话**，用 `@[conversation:"旧会话标题或ID"]` 挂载背景，并明确指向 `PROJECT_MAP.md`、上一阶段 `README.md` 或当前 `01_spec.md`（优先读磁盘归档文档，**禁止通读整个 `transcript.jsonl`**），开局只需约 20k 上下文即可无缝衔接，避免冷读整包旧历史。
-  - 守护脚本内部对 `engineer` / `code_reviewer` / `architect` 的 CLI 续聊会话也内置约 **55 分钟**热缓存窗口与单会话 **6 轮**防雪球上限（可通过 `AGY_SESSION_CACHE_TTL_SEC` / `AGY_SESSION_MAX_TURNS` 调整）：窗口内同底座跨档位直接复用热会话（如 `engineer` 探路用 `Helium Medium` → 写码切 `Helium XHigh` 共享同一热会话）；超窗或超轮自动新开轻量会话并附 `@[conversation:<cid>]` 按需引用。
+- **会话侧边栏面板（`LRW Bio`）自动绑定与低消耗查状态规则**：
+  - **主动绑定当前会话且严格会话隔离**：启动 `lrw-bio-orchestrator` 立项或创建首个任务目录时，主对话应顺带调用一次 `open_bio_panel(conversation_id="<当前会话 Conversation ID>", task_dir="<任务或项目目录>")`（系统提示词 `<user_information>` 中的 `Conversation ID`），使右侧边栏 **`LRW Bio` 面板**自动打开并锁定到当前会话；面板也会主动扫描当前会话日志与守护进程记录的 `ANTIGRAVITY_ROOT_CONVERSATION_ID`，**仅展示当前会话内的项目与分阶段子任务（总-分视图），绝不跨会话串台**。
+  - **任务状态单轮直读磁盘，不用会话复用或 `@会话ID`**：远程任务长跑期间切勿在已膨胀的主对话或 `/btw` 里追问状态——直接在会话右侧 `LRW Bio` 面板查看「架构」（点击发光**服务器**贴纸直达运行中任务的「任务状态」）、「全局地图」（总-分展示本会话全部任务，点击任一任务选择「代码查看 / 任务状态 / 结果查看」），或点「刷新状态总结」（对应 `daemon_runner.py brief <任务目录>`）：**任务状态与 `brief` 总结采用无状态单轮直读磁盘当前快照，不复用旧会话 ID 也不挂载 `@会话ID`**，避免旧日志累加上下文。
+  - **长间隔跨阶段新开对话与内部改码热缓存边界**：仅在人工隔了 1 小时以上需要新开聊天窗口推进**下一阶段科学讨论**时，才用 `@[conversation:"旧会话标题或ID"]` + `PROJECT_MAP.md` / 上阶段 `README.md` 轻载衔接（禁止通读 `transcript.jsonl`）；守护脚本内部的 `session_key` 会话复用仅用于 55 分钟热缓存窗内连续多轮修改/复审同一份代码的 `engineer` / `code_reviewer` / `architect`。
 
 ## 主动启动流程（先创建架构师 Agent）
 
 当用户主动启动 `lrw-bio-orchestrator` 任务时，按以下顺序执行：
 
-1. **第一步直接轻载唤醒架构师 subagent 并深入讨论立意与方案**：直接调用 `invoke_subagent` 唤醒插件原生注册的 `bio-architect`（`Role: "Bio Architect"`, `Model: "Gemini Neon (High)"`，省去 `read_file` + `define_subagent` 的双倍上下文开销）。**严禁在主对话里先大规模调集群命令读数据表或粘贴长篇环境全文**——若已明确需求，先把初始背景简要落盘到 `<任务目录>/00_request.md`，传给架构师的 Prompt **只放 5～15 行核心背景 + 磁盘文件路径指针**（`00_request.md`、对应 `servers/*.md` 路径与 3 行精简环境摘要、`PROJECT_MAP.md` 路径；若主对话此前已有口头讨论但未全部写进 `00_request.md`，可附主会话日志路径供架构师仅在缺信息时按需检索，**禁止让架构师通读整份主会话 `transcript.jsonl`**）。
+1. **第一步直接轻载唤醒架构师 subagent、绑定当前会话侧边栏面板并深入讨论立意与方案**：直接调用 `invoke_subagent` 唤醒插件原生注册的 `bio-architect`（`Role: "Bio Architect"`, `Model: "Gemini Neon (High)"`，省去 `read_file` + `define_subagent` 的双倍上下文开销），并在同一轮并行调用一次 `open_bio_panel(conversation_id="<当前会话 Conversation ID>", task_dir="<任务或项目目录，若已确定>")` 让当前会话右侧边栏主动绑定并跟踪本会话任务。**严禁在主对话里先大规模调集群命令读数据表或粘贴长篇环境全文**——若已明确需求，先把初始背景简要落盘到 `<任务目录>/00_request.md`，传给架构师的 Prompt **只放 5～15 行核心背景 + 磁盘文件路径指针**（`00_request.md`、对应 `servers/*.md` 路径与 3 行精简环境摘要、`PROJECT_MAP.md` 路径；若主对话此前已有口头讨论但未全部写进 `00_request.md`，可附主会话日志路径供架构师仅在缺信息时按需检索，**禁止让架构师通读整份主会话 `transcript.jsonl`**）。
    - **可选省轮次捷径与工程师前置数据探路（`init` + `recon`）**：若已明确工作区或任务目录，可先运行 1 条零 Token `python $runner init [任务目录] --backend lrw --workspace <工作区名>` 一次拿齐精简环境索引、`servers/*.md` 路径与 `PROJECT_MAP.md` 摘要；若上游输入目录结构、压缩包原样表头或基因/染色体 ID 编码尚不清楚（或架构师返回 `NEED_DATA_RECON:`），直接运行 `python -u $runner recon <任务目录> [--backend lrw --workspace <工作区名>] [--paths <路径>]`——由 `bio-engineer` 以 `Helium Medium` 前置只读摸清路径、表头与 ID 特征写入 `<任务目录>/state/data_recon.md`，同时供架构师定方案、Co-PI 预审及工程师后续 `Helium XHigh` 写码热缓存复用。
    - **强制两段过审 + 阶段二默认 Co-PI 异构红队预审 + 落盘可读蓝图（立意深度 + 方法细节缺一不可）**：架构师每轮按“目标 → 输入 → 方法细节 → 拆分 → 验收”的顺序聚焦当前阶段相关的所有问题并推进，且必须完整走完两段过审：
      1. **阶段一（`STATUS: DEBATE [阶段一：工作内容与前提确认]`）**：由 `bio-architect`（`Neon High`）与研究者深度碰撞**科学目的、这套方案做完能解释什么生物学机制/演化规律、相比常规套路有什么创新切入点**、前提盲区、输入/样本/参考版本、暂不做什么及长任务拆份（**阶段一不启动 Co-PI**，避免前提未对齐前白吵）。

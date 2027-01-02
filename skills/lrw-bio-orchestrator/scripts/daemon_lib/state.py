@@ -47,6 +47,37 @@ ALERT_PHASES = {
 }
 
 
+def detect_current_conversation_id(explicit: str | None = None) -> str:
+    """自动读取当前 Antigravity 会话 ID（优先根会话 ID，使子代理命令也归属到用户当前会话）。"""
+    for cand in (
+        explicit,
+        os.environ.get("LRW_BIO_CONVERSATION_ID"),
+        os.environ.get("ANTIGRAVITY_ROOT_CONVERSATION_ID"),
+        os.environ.get("ANTIGRAVITY_CONVERSATION_ID"),
+    ):
+        val = str(cand or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def stamp_watch_conversation_id(state: dict[str, Any], explicit: str | None = None) -> str:
+    """将当前会话 ID 绑定进 job_watch.json，供侧边栏严格按会话隔离展示。"""
+    cid = detect_current_conversation_id(explicit)
+    if not cid:
+        return str(state.get("conversation_id") or "").strip()
+    if not state.get("conversation_id"):
+        state["conversation_id"] = cid
+    existing = state.get("conversation_ids")
+    cids = [str(x).strip() for x in (existing if isinstance(existing, list) else []) if str(x).strip()]
+    if state.get("conversation_id") and str(state["conversation_id"]) not in cids:
+        cids.insert(0, str(state["conversation_id"]))
+    if cid not in cids:
+        cids.append(cid)
+    state["conversation_ids"] = cids
+    return cid
+
+
 def get_panel_registry_path() -> Path:
     custom = os.environ.get("LRW_BIO_TASK_REGISTRY")
     if custom:
@@ -54,8 +85,8 @@ def get_panel_registry_path() -> Path:
     return (Path.home() / ".lrw-bio-orchestrator" / "task_registry.json").resolve()
 
 
-def register_task_for_panel(task_dir: Path) -> None:
-    """将真实任务目录自动登记到本机面板注册表（跳过系统临时目录中的单测沙箱，零 Token 供侧边栏面板秒级发现）。"""
+def register_task_for_panel(task_dir: Path, conversation_id: str | None = None) -> None:
+    """将真实任务目录及其所属会话 ID 自动登记到本机面板注册表（跳过系统临时目录中的单测沙箱，零 Token 供会话面板秒级发现）。"""
     try:
         resolved = task_dir.resolve()
         tmp_root = Path(tempfile.gettempdir()).resolve()
@@ -63,15 +94,38 @@ def register_task_for_panel(task_dir: Path) -> None:
             return
         reg_path = get_panel_registry_path()
         reg_path.parent.mkdir(parents=True, exist_ok=True)
-        entries: list[dict[str, str]] = []
+        entries: list[dict[str, Any]] = []
         if reg_path.is_file():
             raw = json.loads(read_text_utf8(reg_path, lossy=True))
             if isinstance(raw, dict) and isinstance(raw.get("tasks"), list):
                 entries = [x for x in raw["tasks"] if isinstance(x, dict) and x.get("path")]
         norm_p = str(resolved)
+        prev_entry = next((x for x in entries if str(x.get("path")) == norm_p), {})
+        cids: list[str] = [
+            str(x).strip()
+            for x in (prev_entry.get("conversation_ids") or [])
+            if str(x).strip()
+        ]
+        wf = resolved / "state" / "job_watch.json"
+        if wf.is_file():
+            try:
+                wdoc = json.loads(wf.read_text(encoding="utf-8-sig"))
+                for wc in [wdoc.get("conversation_id"), *(wdoc.get("conversation_ids") or [])]:
+                    wcs = str(wc or "").strip()
+                    if wcs and wcs not in cids:
+                        cids.append(wcs)
+            except Exception:
+                pass
+        cur_cid = detect_current_conversation_id(conversation_id)
+        if cur_cid and cur_cid not in cids:
+            cids.append(cur_cid)
+
         entries = [x for x in entries if str(x.get("path")) != norm_p]
-        entries.insert(0, {"path": norm_p, "name": resolved.name, "updated_at": now_iso()})
-        entries = entries[:60]
+        rec: dict[str, Any] = {"path": norm_p, "name": resolved.name, "updated_at": now_iso()}
+        if cids:
+            rec["conversation_ids"] = cids
+        entries.insert(0, rec)
+        entries = entries[:80]
         tmp_f = reg_path.with_name(f"task_registry.{os.getpid()}.tmp")
         write_text_utf8_lf(tmp_f, json.dumps({"tasks": entries}, ensure_ascii=False, indent=2) + "\n")
         tmp_f.replace(reg_path)
@@ -86,9 +140,15 @@ def save_watch_state(task_dir: Path, state: dict[str, Any]) -> None:
     prev_phase = ""
     if watch_file.is_file():
         try:
-            prev_phase = str(json.loads(watch_file.read_text(encoding="utf-8-sig")).get("phase") or "")
+            old_doc = json.loads(watch_file.read_text(encoding="utf-8-sig"))
+            prev_phase = str(old_doc.get("phase") or "")
+            if not state.get("conversation_ids") and old_doc.get("conversation_ids"):
+                state["conversation_ids"] = list(old_doc["conversation_ids"])
+            if not state.get("conversation_id") and old_doc.get("conversation_id"):
+                state["conversation_id"] = old_doc["conversation_id"]
         except Exception:
             prev_phase = ""
+    cid = stamp_watch_conversation_id(state)
     state["updated_at"] = now_iso()
     tmp = state_dir / f"job_watch.{os.getpid()}.tmp"
     try:
@@ -98,7 +158,7 @@ def save_watch_state(task_dir: Path, state: dict[str, Any]) -> None:
         tmp.unlink(missing_ok=True)
         raise
     new_phase = str(state.get("phase") or "")
-    register_task_for_panel(task_dir)
+    register_task_for_panel(task_dir, conversation_id=cid or None)
     if new_phase and new_phase != prev_phase:
         tag = "异常" if new_phase in ALERT_PHASES else "摘要"
         print(

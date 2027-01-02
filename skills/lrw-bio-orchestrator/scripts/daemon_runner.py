@@ -80,6 +80,7 @@ def add_common_flags(p: argparse.ArgumentParser, suppress_defaults: bool = False
     p.add_argument("--reviewer-model", default=_d(MODEL_CODE_REVIEWER), help=f"代码审核员模型 (默认 {MODEL_CODE_REVIEWER}，与工程师跨底座异构)")
     p.add_argument("--auditor-model", default=_d(MODEL_RESULT_AUDITOR), help=f"结果审核员模型 (默认 {MODEL_RESULT_AUDITOR})")
     p.add_argument("--viz-model", default=_d(MODEL_VISUAL_DESIGNER), help=f"CNS 美工模型 (默认 {MODEL_VISUAL_DESIGNER} ExHigh)")
+    p.add_argument("--conversation-id", default=_d(None), help="可选：显式指定归属会话 ID（默认自动读取 ANTIGRAVITY_ROOT_CONVERSATION_ID）")
     p.add_argument("--allow-carbon-rescue", action="store_true", default=_d(False), help="允许在最后一轮死锁时启用一次 Carbon High 特种救援（默认关闭以省额度与提速）")
 
 

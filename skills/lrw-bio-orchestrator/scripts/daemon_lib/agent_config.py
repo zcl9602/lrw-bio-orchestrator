@@ -374,17 +374,65 @@ def record_agent_activity(
         tmp.unlink(missing_ok=True)
 
 
-def build_agent_roster_snapshot(task_dir: Path | None = None, watch: dict[str, Any] | None = None) -> dict[str, Any]:
+def detect_co_pi_completed(
+    task_dir: Path | None,
+    watch: dict[str, Any] | None,
+    *,
+    session_has_co_pi: bool = False,
+) -> bool:
+    """
+    综合判定 Co-PI 异构预审是否已完成（兼容 `daemon_runner.py co-pi` 与主会话原生 `invoke_subagent("bio-co-pi")` 两种路径）：
+    1. 若显式标记 `--no-co-pi`（`co_pi_review.skipped == True` 且 `reason == "cli_no_co_pi"`）则返回 False；
+    2. `co_pi_review.completed == True`、`state/co_pi_review.md` 落盘、`agent_activity.json` 记录过 `co_pi` 运行，或草稿/争辩/规格书含 Co-PI 预审痕迹则返回 True；
+    3. 当 `01_spec.md` 已正式签发并进入写码/执行/归档阶段（且未显式禁用 `--no-co-pi`）时，说明立项双段过审与默认 Co-PI 关卡已通过，返回 True。
+    """
+    w = watch or {}
+    co_pi_meta = w.get("co_pi_review") if isinstance(w.get("co_pi_review"), dict) else {}
+    if co_pi_meta.get("completed"):
+        return True
+    if co_pi_meta.get("skipped") and str(co_pi_meta.get("reason") or "") == "cli_no_co_pi":
+        return False
+
+    if task_dir is not None and task_dir.is_dir():
+        td = task_dir.resolve()
+        if (td / "state" / "co_pi_review.md").is_file():
+            return True
+        act_doc = _load_json_dict(td / "state" / "agent_activity.json")
+        act_cp = (act_doc.get("agents") or {}).get("co_pi") if isinstance(act_doc.get("agents"), dict) else None
+        if isinstance(act_cp, dict) and int(act_cp.get("runs") or 0) > 0:
+            return True
+        for fn in ("01_method_draft.md", "01_debate.md", "01_spec.md"):
+            fp = td / fn
+            if fp.is_file():
+                low = read_text_utf8(fp, lossy=True)[:16000].lower()
+                if any(tok in low for tok in ("co-pi", "co_pi", "异构预审", "红队预审")):
+                    return True
+        has_spec = (td / "01_spec.md").is_file()
+        phase = str(w.get("phase") or ("SPEC_READY" if has_spec else "INIT")).upper()
+        if has_spec and not co_pi_meta.get("skipped"):
+            if session_has_co_pi or phase not in ("INIT", "PLANNING", "DEBATING", "NEED_HUMAN"):
+                return True
+    return False
+
+
+def build_agent_roster_snapshot(
+    task_dir: Path | None = None,
+    watch: dict[str, Any] | None = None,
+    *,
+    session_has_co_pi: bool = False,
+) -> dict[str, Any]:
     """组装供 Swarm 风格侧边栏渲染的 7 角色完整编队、实时状态、生效模型/思考强度与异构健康提示。"""
     g_ov, t_ov = load_agent_overrides(task_dir)
     act_doc = _load_json_dict(task_dir.resolve() / "state" / "agent_activity.json") if (task_dir and task_dir.is_dir()) else {}
     act_agents = act_doc.get("agents") if isinstance(act_doc.get("agents"), dict) else {}
     phase = str((watch or {}).get("phase") or "INIT").upper()
     co_pi_meta = (watch or {}).get("co_pi_review") or {}
+    co_pi_done = detect_co_pi_completed(task_dir, watch, session_has_co_pi=session_has_co_pi)
 
     phase_active_map = {
         "PLANNING": "architect",
         "DEBATING": "architect",
+        "CO_PI_REVIEW": "co_pi",
         "CODE_WRITING": "engineer",
         "CODE_REVIEWING": "code_reviewer",
         "AUDITING": "result_auditor",
@@ -418,7 +466,9 @@ def build_agent_roster_snapshot(task_dir: Path | None = None, watch: dict[str, A
         st = str(act.get("status") or "idle")
         if st != "working" and inferred_working == key:
             st = "working"
-        if key == "co_pi" and st == "idle" and co_pi_meta.get("completed"):
+        if key == "co_pi" and st == "idle" and co_pi_done:
+            st = "done"
+        if key == "architect" and st == "idle" and task_dir and (task_dir / "01_spec.md").is_file():
             st = "done"
 
         roster.append({
@@ -439,7 +489,7 @@ def build_agent_roster_snapshot(task_dir: Path | None = None, watch: dict[str, A
             "has_task_override": key in t_ov,
             "has_global_override": key in g_ov,
             "status": st,
-            "runs": int(act.get("runs") or (co_pi_meta.get("rounds") if key == "co_pi" and co_pi_meta.get("rounds") else 0)),
+            "runs": int(act.get("runs") or (co_pi_meta.get("rounds") if key == "co_pi" and co_pi_meta.get("rounds") else (1 if key == "co_pi" and co_pi_done else 0))),
             "elapsed_sec": act.get("elapsed_sec"),
             "last_role": act.get("last_role") or "",
             "updated_at": act.get("updated_at") or "",
@@ -463,11 +513,16 @@ def build_agent_roster_snapshot(task_dir: Path | None = None, watch: dict[str, A
     }
 
 
-def compute_pipeline_stages_state(watch: dict[str, Any] | None, task_dir: Path | None) -> dict[str, Any]:
-    """根据当前 phase 计算 7 个主流程阶段的激活/完成/告警状态，驱动顶部阶段进度条与架构图连线。"""
+def compute_pipeline_stages_state(
+    watch: dict[str, Any] | None,
+    task_dir: Path | None,
+    *,
+    session_has_co_pi: bool = False,
+) -> dict[str, Any]:
+    """根据当前 phase 计算流程状态（含综合 Co-PI 完成检测），供架构图连线与任务状态页驱动。"""
     w = watch or {}
     phase = str(w.get("phase") or ("SPEC_READY" if (task_dir and (task_dir / "01_spec.md").is_file()) else "INIT")).upper()
-    co_pi_done = bool((w.get("co_pi_review") or {}).get("completed"))
+    co_pi_done = detect_co_pi_completed(task_dir, w, session_has_co_pi=session_has_co_pi)
     has_spec = bool(task_dir and (task_dir / "01_spec.md").is_file())
     has_viz = bool(task_dir and (task_dir / "figures" / "VISUAL_DESIGN_NOTES.md").is_file())
 

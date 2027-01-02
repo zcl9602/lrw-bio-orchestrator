@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
 """
-LRW Bio Orchestrator 零上下文占用侧边栏 MCP App 服务端（SEP-1865 / Antigravity aux_pane + global）。
+LRW Bio Orchestrator 会话内聚零上下文侧边栏 MCP App 服务端（SEP-1865 / Antigravity aux_pane）。
 
 设计要点：
 1. 纯 Python 标准库实现 Stdio JSON-RPC 2.0 MCP Server（零 pip 第三方依赖，Windows/Linux/macOS 开箱即用）；
-2. 仅暴露 1 个极简入口工具 `open_bio_panel`（支持右侧边栏 `+` 菜单 `aux_pane` 与左侧栏 `global` 打开）；
-3. 其余全部交互动作（任务扫描、详情刷新、一键 Helium Low 结果总结 `brief`、工程师代码方案确认/打回 `confirm-code`、添加项目根目录）
-   均标记 `_meta.ui.visibility = ["app"]`——对大模型完全隐藏，占 0 个模型上下文 Token；
-4. `tools/call` 采用工作线程并发分发 + stdout 写锁，生成 `brief` 期间绝不阻塞宿主 `ping` 或切换查看其他任务。
+2. 仅暴露 1 个会话侧边栏入口工具 `open_bio_panel`（严格按当前 `conversation_id` 主动探测并隔离本会话任务，绝不跨会话串台）；
+3. 其余交互动作（会话任务同步、模型与思考强度热切换、单轮无状态 `Helium Low` 状态总结、代码方案确认/打回、打开 `present-html` 演示稿）
+   均标记 `_meta.ui.visibility = ["app"]`——对大模型完全隐藏，占 0 个主对话上下文 Token；
+4. `tools/call` 采用工作线程并发分发 + stdout 写锁，生成总结期间绝不阻塞宿主 `ping` 或切换标签页。
 """
 
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import json
 import os
 import subprocess
 import sys
 import threading
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -27,30 +27,25 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from daemon_lib.agent_config import (
-    build_agent_roster_snapshot,
-    compute_pipeline_stages_state,
     reset_all_agent_overrides,
     save_agent_override,
 )
 from daemon_lib.core import (
-    DEFAULT_CODE_CONFIRM_TIMEOUT_SEC,
     IS_WINDOWS,
     configure_stdio_utf8,
-    now_iso,
     read_text_utf8,
     utf8_child_env,
-    write_text_utf8_lf,
 )
-from daemon_lib.project_map import resolve_project_map_path
+from daemon_lib.panel_data import (
+    build_panel_snapshot,
+    is_task_daemon_alive,
+    resolve_session_conversation_id,
+)
 from daemon_lib.state import (
     calc_scripts_sha256,
-    get_panel_registry_path,
-    is_local_pid_alive,
-    load_watch_state,
-    parse_spec_header,
     register_task_for_panel,
 )
-from daemon_lib.walkthrough import WALKTHROUGH_FILENAME, write_confirm_response_signal
+from daemon_lib.walkthrough import write_confirm_response_signal
 
 
 APP_URI = "ui://lrw-bio/panel.html"
@@ -59,269 +54,32 @@ DEFAULT_HTML_PATH = (_SCRIPTS_DIR.parent / "ui" / "bio_panel.html").resolve()
 DAEMON_RUNNER_PATH = (_SCRIPTS_DIR / "daemon_runner.py").resolve()
 
 
-def _file_uri(p: Path) -> str:
-    return p.resolve().as_uri()
+def _child_env_with_cid(conversation_id: str) -> dict[str, str]:
+    env = utf8_child_env()
+    if conversation_id:
+        env["LRW_BIO_CONVERSATION_ID"] = conversation_id
+    return env
 
 
-def _is_task_dir(p: Path) -> bool:
-    if not p.is_dir():
-        return False
-    return any(
-        (p / rel).is_file()
-        for rel in ("state/job_watch.json", "01_spec.md", "01_method_draft.md", "00_request.md", WALKTHROUGH_FILENAME)
-    )
-
-
-def is_task_daemon_alive(task_dir: Path) -> bool:
-    lf = task_dir / "state" / "daemon.lock"
-    if not lf.is_file():
-        return False
-    try:
-        pid = int(json.loads(read_text_utf8(lf, lossy=True)).get("pid") or 0)
-        return bool(pid and is_local_pid_alive(pid))
-    except Exception:
-        return False
-
-
-def _roots_store_path(data_dir: Path | None) -> Path:
-    base = data_dir if data_dir is not None else (Path.home() / ".lrw-bio-orchestrator")
-    base.mkdir(parents=True, exist_ok=True)
-    return (base / "panel_roots.json").resolve()
-
-
-def _load_extra_roots(data_dir: Path | None) -> list[Path]:
-    sp = _roots_store_path(data_dir)
-    if not sp.is_file():
-        return []
-    try:
-        raw = json.loads(read_text_utf8(sp, lossy=True))
-        items = raw.get("roots") if isinstance(raw, dict) else []
-        return [Path(str(x)).expanduser().resolve() for x in (items or []) if x]
-    except Exception:
-        return []
-
-
-def _save_extra_root(root_path: Path, data_dir: Path | None) -> list[Path]:
-    cur = _load_extra_roots(data_dir)
-    rp = root_path.expanduser().resolve()
-    merged = [rp, *[p for p in cur if p != rp]][:30]
-    sp = _roots_store_path(data_dir)
-    write_text_utf8_lf(sp, json.dumps({"roots": [str(p) for p in merged]}, ensure_ascii=False, indent=2) + "\n")
-    return merged
-
-
-def discover_known_tasks(data_dir: Path | None = None, hint_dir: str | None = None) -> list[Path]:
-    """聚合任务自动注册表、用户手动添加的项目根与当前工作目录，秒级发现所有任务目录（零 Token）。"""
-    seen: set[Path] = set()
-    tasks: list[Path] = []
-
-    def _add_if_task(cand: Path) -> None:
-        try:
-            rp = cand.resolve()
-        except Exception:
-            return
-        if rp not in seen and _is_task_dir(rp):
-            seen.add(rp)
-            tasks.append(rp)
-
-    def _scan_root(root: Path, max_depth: int = 3) -> None:
-        if not root.exists():
-            return
-        if _is_task_dir(root):
-            _add_if_task(root)
-            return
-        if not root.is_dir():
-            return
-        skip_names = {".git", "node_modules", "__pycache__", ".pixi", ".venv", "venv", "results", "logs", "scripts", "state"}
-
-        def _walk(cur: Path, depth: int) -> None:
-            if depth > max_depth:
-                return
-            try:
-                children = sorted(cur.iterdir())
-            except Exception:
-                return
-            for ch in children:
-                if not ch.is_dir() or ch.name.startswith(".") or ch.name in skip_names:
-                    continue
-                if _is_task_dir(ch):
-                    _add_if_task(ch)
-                else:
-                    _walk(ch, depth + 1)
-
-        _walk(root, 1)
-
-    if hint_dir:
-        hp = Path(hint_dir).expanduser()
-        _scan_root(hp, max_depth=3)
-
-    reg_p = get_panel_registry_path()
-    if reg_p.is_file():
-        try:
-            raw = json.loads(read_text_utf8(reg_p, lossy=True))
-            for item in (raw.get("tasks") or []):
-                if isinstance(item, dict) and item.get("path"):
-                    _add_if_task(Path(str(item["path"])))
-        except Exception:
-            pass
-
-    for r in _load_extra_roots(data_dir):
-        _scan_root(r, max_depth=3)
-
-    _scan_root(Path.cwd(), max_depth=2)
-
-    def _sort_key(td: Path) -> float:
-        wf = td / "state" / "job_watch.json"
-        if wf.is_file():
-            return wf.stat().st_mtime
-        for fn in (WALKTHROUGH_FILENAME, "01_spec.md", "01_method_draft.md", "00_request.md"):
-            fp = td / fn
-            if fp.is_file():
-                return fp.stat().st_mtime
-        return 0.0
-
-    tasks.sort(key=_sort_key, reverse=True)
-    return tasks[:50]
-
-
-def _build_task_summary_item(td: Path) -> dict[str, Any]:
-    w = load_watch_state(td)
-    phase = str(w.get("phase") or ("SPEC_READY" if (td / "01_spec.md").is_file() else "INIT"))
-    tgt = w.get("target") or {}
-    pm = resolve_project_map_path(td)
-    proj_name = pm.parent.name if pm.is_file() else td.parent.name
-    return {
-        "task_dir": str(td),
-        "name": td.name,
-        "project": proj_name,
-        "phase": phase,
-        "attempt": int(w.get("attempt") or 0),
-        "backend": str(tgt.get("backend") or "-"),
-        "workspace": str(tgt.get("workspace") or "-"),
-        "updated_at": str(w.get("updated_at") or ""),
-        "has_walkthrough": (td / WALKTHROUGH_FILENAME).is_file(),
-        "has_brief": (td / "state" / "latest_brief.md").is_file(),
-        "waiting_confirm": phase == "WAITING_CODE_CONFIRM",
-    }
-
-
-def build_task_detail_payload(td: Path) -> dict[str, Any]:
-    """读取单个任务目录的完整面板状态（代码走查、10 min 倒计时、最新 Helium Low 总结、PROJECT_MAP 与文档 URI）。"""
-    td = td.resolve()
-    w = load_watch_state(td)
-    phase = str(w.get("phase") or ("SPEC_READY" if (td / "01_spec.md").is_file() else "INIT"))
-    tgt = w.get("target") or {}
-    rec = w.get("receipt") or {}
-    daemon_alive = is_task_daemon_alive(td)
-
-    wt_file = td / WALKTHROUGH_FILENAME
-    wt_text = read_text_utf8(wt_file, lossy=True).strip()[:18000] if wt_file.is_file() else ""
-
-    remaining_sec: int | None = None
-    since_raw = str(w.get("pending_confirm_since") or "").strip()
-    if phase == "WAITING_CODE_CONFIRM" and since_raw:
-        try:
-            since_dt = dt.datetime.fromisoformat(since_raw)
-            if since_dt.tzinfo is None:
-                since_dt = since_dt.replace(tzinfo=dt.timezone.utc)
-            elapsed = (dt.datetime.now(dt.timezone.utc) - since_dt.astimezone(dt.timezone.utc)).total_seconds()
-            remaining_sec = max(0, int(DEFAULT_CODE_CONFIRM_TIMEOUT_SEC - elapsed))
-        except Exception:
-            remaining_sec = DEFAULT_CODE_CONFIRM_TIMEOUT_SEC
-
-    brief_file = td / "state" / "latest_brief.md"
-    brief_text = read_text_utf8(brief_file, lossy=True).strip()[:12000] if brief_file.is_file() else ""
-    brief_mtime = (
-        dt.datetime.fromtimestamp(brief_file.stat().st_mtime).astimezone().isoformat(timespec="seconds")
-        if brief_file.is_file()
-        else ""
-    )
-
-    readme_file = td / "README.md"
-    readme_excerpt = read_text_utf8(readme_file, lossy=True).strip()[:8000] if readme_file.is_file() else ""
-
-    spec_file = td / "01_spec.md"
-    spec_meta = parse_spec_header(spec_file) if spec_file.is_file() else {}
-    pm_file = resolve_project_map_path(td, spec_meta=spec_meta)
-    pm_text = read_text_utf8(pm_file, lossy=True).strip()[:10000] if pm_file.is_file() else ""
-
-    files_links: list[dict[str, str]] = []
-    for label, cand in [
-        ("01b_code_walkthrough.md", wt_file),
-        ("01_spec.md", spec_file),
-        ("01_method_draft.md", td / "01_method_draft.md"),
-        ("README.md", readme_file),
-        ("02_audit_result.md", td / "02_audit_result.md"),
-        ("03_escalation.md", td / "03_escalation.md"),
-        ("data_recon.md", td / "state" / "data_recon.md"),
-        ("PROJECT_MAP.md", pm_file),
-    ]:
-        if cand.is_file():
-            files_links.append({"label": label, "path": str(cand), "uri": _file_uri(cand)})
-
-    handle_id = rec.get("job_id") or rec.get("task_id") or rec.get("pid") or "-"
-    return {
-        "task_dir": str(td),
-        "name": td.name,
-        "phase": phase,
-        "attempt": int(w.get("attempt") or 0),
-        "updated_at": str(w.get("updated_at") or ""),
-        "daemon_alive": daemon_alive,
-        "backend": str(tgt.get("backend") or rec.get("backend") or "-"),
-        "workspace": str(tgt.get("workspace") or rec.get("workspace_name") or "-"),
-        "route": str(tgt.get("lrw_route") or rec.get("handle_type") or "-"),
-        "handle_id": str(handle_id),
-        "last_poll": w.get("last_poll") or {},
-        "approved_sha256": str(w.get("approved_sha256") or "")[:16],
-        "confirmed_count": len(w.get("confirmed_file_shas") or {}),
-        "confirm_history": (w.get("code_confirm_history") or [])[-5:],
-        "waiting_confirm": phase == "WAITING_CODE_CONFIRM",
-        "confirm_remaining_sec": remaining_sec,
-        "walkthrough_text": wt_text,
-        "brief_text": brief_text,
-        "brief_updated_at": brief_mtime,
-        "readme_excerpt": readme_excerpt,
-        "project_map_path": str(pm_file) if pm_file.is_file() else "",
-        "project_map_text": pm_text,
-        "files": files_links,
-    }
-
-
-def build_panel_snapshot(data_dir: Path | None, selected_task_dir: str | None = None) -> dict[str, Any]:
-    tasks = discover_known_tasks(data_dir=data_dir, hint_dir=selected_task_dir)
-    items = [_build_task_summary_item(t) for t in tasks]
-    chosen: Path | None = None
-    if selected_task_dir:
-        cand = Path(selected_task_dir).expanduser().resolve()
-        if _is_task_dir(cand):
-            chosen = cand
-    if chosen is None and tasks:
-        # 优先默认选中正等待确认代码或运行中的任务
-        waiting = next((t for t in tasks if load_watch_state(t).get("phase") == "WAITING_CODE_CONFIRM"), None)
-        chosen = waiting or tasks[0]
-    chosen_watch = load_watch_state(chosen) if chosen is not None else {}
-    detail = build_task_detail_payload(chosen) if chosen is not None else None
-    return {
-        "generated_at": now_iso(),
-        "tasks": items,
-        "selected": detail,
-        "pipeline": compute_pipeline_stages_state(chosen_watch, chosen),
-        "agent_system": build_agent_roster_snapshot(chosen, chosen_watch),
-    }
-
-
-def handle_run_brief(task_dir_str: str, question: str, data_dir: Path | None) -> dict[str, Any]:
+def handle_run_brief(
+    task_dir_str: str,
+    question: str,
+    data_dir: Path | None,
+    conversation_id: str = "",
+) -> dict[str, Any]:
     td = Path(task_dir_str).expanduser().resolve()
     if not td.is_dir():
         raise RuntimeError(f"任务目录不存在: {td}")
-    register_task_for_panel(td)
+    register_task_for_panel(td, conversation_id=conversation_id or None)
     cmd = [sys.executable, "-u", str(DAEMON_RUNNER_PATH), "brief", str(td), "--no-login"]
+    if conversation_id:
+        cmd.extend(["--conversation-id", conversation_id])
     if question.strip():
         cmd.extend(["-q", question.strip()])
     res = subprocess.run(
         cmd,
         cwd=str(td),
-        env=utf8_child_env(),
+        env=_child_env_with_cid(conversation_id),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -330,15 +88,25 @@ def handle_run_brief(task_dir_str: str, question: str, data_dir: Path | None) ->
     )
     if res.returncode != 0:
         err_msg = (res.stderr or res.stdout or f"exit={res.returncode}").strip()[-1200:]
-        raise RuntimeError(f"生成结果总结失败: {err_msg}")
-    return build_panel_snapshot(data_dir=data_dir, selected_task_dir=str(td))
+        raise RuntimeError(f"生成状态总结失败: {err_msg}")
+    return build_panel_snapshot(
+        data_dir=data_dir,
+        selected_task_dir=str(td),
+        conversation_id=conversation_id or None,
+    )
 
 
-def handle_confirm_code(task_dir_str: str, action: str, message: str, data_dir: Path | None) -> dict[str, Any]:
+def handle_confirm_code(
+    task_dir_str: str,
+    action: str,
+    message: str,
+    data_dir: Path | None,
+    conversation_id: str = "",
+) -> dict[str, Any]:
     td = Path(task_dir_str).expanduser().resolve()
     if not td.is_dir():
         raise RuntimeError(f"任务目录不存在: {td}")
-    register_task_for_panel(td)
+    register_task_for_panel(td, conversation_id=conversation_id or None)
     act = action.strip().lower()
     if act not in ("approve", "revise", "architect_auto"):
         raise RuntimeError(f"不支持的确认动作: {action}")
@@ -354,6 +122,8 @@ def handle_confirm_code(task_dir_str: str, action: str, message: str, data_dir: 
         log_p = td / "state" / "panel_resume.log"
         log_p.parent.mkdir(parents=True, exist_ok=True)
         cmd = [sys.executable, "-u", str(DAEMON_RUNNER_PATH), "confirm-code", str(td)]
+        if conversation_id:
+            cmd.extend(["--conversation-id", conversation_id])
         if act == "approve":
             cmd.append("--approve")
         elif act == "architect_auto":
@@ -364,7 +134,7 @@ def handle_confirm_code(task_dir_str: str, action: str, message: str, data_dir: 
         fh = log_p.open("ab")
         popen_kw: dict[str, Any] = {
             "cwd": str(td),
-            "env": utf8_child_env(),
+            "env": _child_env_with_cid(conversation_id),
             "stdin": subprocess.DEVNULL,
             "stdout": fh,
             "stderr": subprocess.STDOUT,
@@ -379,34 +149,20 @@ def handle_confirm_code(task_dir_str: str, action: str, message: str, data_dir: 
             fh.close()
         mode_note = f"已在后台自动启动续跑进程 (PID={proc.pid}，日志见 state/panel_resume.log)"
 
-    snap = build_panel_snapshot(data_dir=data_dir, selected_task_dir=str(td))
+    snap = build_panel_snapshot(
+        data_dir=data_dir,
+        selected_task_dir=str(td),
+        conversation_id=conversation_id or None,
+    )
     snap["notice"] = mode_note
     return snap
 
 
-def handle_add_root(path_str: str, data_dir: Path | None) -> dict[str, Any]:
-    raw = (path_str or "").strip().strip("\"'")
-    if not raw:
-        raise RuntimeError("请输入项目目录或任务目录路径。")
-    p = Path(raw).expanduser().resolve()
-    if not p.exists():
-        raise RuntimeError(f"路径不存在: {p}")
-    if _is_task_dir(p):
-        register_task_for_panel(p)
-        selected = str(p)
-    else:
-        _save_extra_root(p, data_dir)
-        found = discover_known_tasks(data_dir=data_dir, hint_dir=str(p))
-        for td in found:
-            if p in td.parents or td == p:
-                register_task_for_panel(td)
-        selected = str(found[0]) if found else None
-    snap = build_panel_snapshot(data_dir=data_dir, selected_task_dir=selected)
-    snap["notice"] = f"已登记路径并扫描到 {len(snap['tasks'])} 个任务"
-    return snap
-
-
-def handle_set_agent_model(args: dict[str, Any], data_dir: Path | None) -> dict[str, Any]:
+def handle_set_agent_model(
+    args: dict[str, Any],
+    data_dir: Path | None,
+    conversation_id: str = "",
+) -> dict[str, Any]:
     agent_key = str(args.get("agent_key") or "").strip()
     scope = str(args.get("scope") or "global").strip().lower()
     if scope not in ("global", "task"):
@@ -434,8 +190,52 @@ def handle_set_agent_model(args: dict[str, Any], data_dir: Path | None) -> dict[
             else f"已更新 {agent_key} ({scope_cn}) → {args.get('model')} · {args.get('thinking')}（下一轮调用自动热生效）"
         )
 
-    snap = build_panel_snapshot(data_dir=data_dir, selected_task_dir=td_raw or None)
+    snap = build_panel_snapshot(
+        data_dir=data_dir,
+        selected_task_dir=td_raw or None,
+        conversation_id=conversation_id or None,
+    )
     snap["notice"] = note
+    return snap
+
+
+def handle_open_html_report(
+    html_path_str: str,
+    task_dir_str: str,
+    data_dir: Path | None,
+    conversation_id: str = "",
+) -> dict[str, Any]:
+    """在本地桌面默认浏览器打开 present-html 生成的静态 HTML 汇报文件（严格校验仅允许本会话任务/项目下的 .html 文件）。"""
+    hp = Path(html_path_str).expanduser().resolve()
+    if not hp.is_file() or hp.suffix.lower() != ".html":
+        raise RuntimeError(f"无效的 HTML 结果文件: {hp}")
+    snap = build_panel_snapshot(
+        data_dir=data_dir,
+        selected_task_dir=task_dir_str or None,
+        conversation_id=conversation_id or None,
+    )
+    allowed_paths = {
+        str(Path(item["path"]).resolve())
+        for item in [
+            *(snap.get("overview", {}).get("present_html_files") or []),
+            *((snap.get("selected") or {}).get("result_view", {}).get("present_html_files") or []),
+        ]
+        if item.get("path")
+    }
+    if str(hp) not in allowed_paths:
+        raise RuntimeError("安全拦截：仅允许打开当前会话任务或项目目录下的 HTML 结果汇报文件。")
+
+    opened = False
+    if IS_WINDOWS or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        try:
+            opened = bool(webbrowser.open(hp.as_uri()))
+        except Exception:
+            opened = False
+    snap["notice"] = (
+        f"已在默认浏览器打开演示稿：{hp.name}"
+        if opened
+        else f"当前环境无图形桌面浏览器，已定位文件：{hp}"
+    )
     return snap
 
 
@@ -444,7 +244,6 @@ PANE_META: dict[str, Any] = {
     "com.google.antigravity/ui": {
         "entrypoints": [
             {"type": "aux_pane", "title": "LRW Bio"},
-            {"type": "global", "title": "LRW Bio"},
         ]
     },
 }
@@ -456,43 +255,57 @@ def get_mcp_tools_manifest() -> list[dict[str, Any]]:
         {
             "name": "open_bio_panel",
             "title": "LRW Bio",
-            "description": "Open the LRW Bio Orchestrator side panel (Helium Low result summaries and 10-min code walkthrough confirmation with zero main-chat context cost).",
+            "description": "Open the session-scoped LRW Bio Orchestrator side panel (agent architecture & model switcher, master-detail project map, representative code view, task status, and result viewer).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "task_dir": {"type": "string", "description": "Optional task or project directory path"}
+                    "conversation_id": {
+                        "type": "string",
+                        "description": "Current conversation ID to strictly bind and isolate this session's tasks",
+                    },
+                    "task_dir": {
+                        "type": "string",
+                        "description": "Optional task or project directory path in this conversation",
+                    },
                 },
             },
             "_meta": PANE_META,
         },
         {
             "name": "panel_list_tasks",
-            "title": "List Bio Tasks",
-            "description": "App-only: list registered tasks and selected task detail.",
+            "title": "Sync Session Bio Tasks",
+            "description": "App-only: actively discover and sync tasks strictly belonging to the current conversation.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"task_dir": {"type": "string"}},
+                "properties": {
+                    "conversation_id": {"type": "string"},
+                    "task_dir": {"type": "string"},
+                },
             },
             "_meta": APP_ONLY_META,
         },
         {
             "name": "panel_get_task",
-            "title": "Get Bio Task Detail",
-            "description": "App-only: fetch live detail for a specific task directory.",
+            "title": "Get Session Bio Task Detail",
+            "description": "App-only: fetch live code/status/result views for a task in the current conversation.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"task_dir": {"type": "string"}},
+                "properties": {
+                    "conversation_id": {"type": "string"},
+                    "task_dir": {"type": "string"},
+                },
                 "required": ["task_dir"],
             },
             "_meta": APP_ONLY_META,
         },
         {
             "name": "panel_run_brief",
-            "title": "Generate Helium Low Result Summary",
-            "description": "App-only: run Helium Low brief summary (~3k tokens) for a task.",
+            "title": "Generate Stateless Helium Low Status Summary",
+            "description": "App-only: run stateless single-turn Helium Low status summary (~3k tokens) from disk snapshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "conversation_id": {"type": "string"},
                     "task_dir": {"type": "string"},
                     "question": {"type": "string"},
                 },
@@ -507,22 +320,12 @@ def get_mcp_tools_manifest() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "conversation_id": {"type": "string"},
                     "task_dir": {"type": "string"},
                     "action": {"type": "string", "enum": ["approve", "revise", "architect_auto"]},
                     "message": {"type": "string"},
                 },
                 "required": ["task_dir", "action"],
-            },
-            "_meta": APP_ONLY_META,
-        },
-        {
-            "name": "panel_add_root",
-            "title": "Add Project or Task Directory",
-            "description": "App-only: register an existing project or task directory.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"path": {"type": "string"}},
-                "required": ["path"],
             },
             "_meta": APP_ONLY_META,
         },
@@ -533,6 +336,7 @@ def get_mcp_tools_manifest() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "conversation_id": {"type": "string"},
                     "agent_key": {"type": "string"},
                     "model": {"type": "string"},
                     "thinking": {"type": "string"},
@@ -541,6 +345,21 @@ def get_mcp_tools_manifest() -> list[dict[str, Any]]:
                     "task_dir": {"type": "string"},
                 },
                 "required": ["agent_key"],
+            },
+            "_meta": APP_ONLY_META,
+        },
+        {
+            "name": "panel_open_html_report",
+            "title": "Open Present-HTML Presentation Report",
+            "description": "App-only: open a present-html generated static HTML report in the system browser.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conversation_id": {"type": "string"},
+                    "task_dir": {"type": "string"},
+                    "path": {"type": "string"},
+                },
+                "required": ["path"],
             },
             "_meta": APP_ONLY_META,
         },
@@ -573,37 +392,68 @@ class BioPanelMcpServer:
             return "<!doctype html><html><body><p>bio_panel.html not found.</p></body></html>"
         return read_text_utf8(self.html_path, lossy=True)
 
-    def dispatch_tool_call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    def dispatch_tool_call(
+        self,
+        name: str,
+        args: dict[str, Any],
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         try:
+            cid = resolve_session_conversation_id(
+                explicit_cid=str(args.get("conversation_id") or "") or None,
+                meta=meta,
+                selected_task_dir=str(args.get("task_dir") or "") or None,
+            )
             if name in ("open_bio_panel", "panel_list_tasks"):
-                snap = build_panel_snapshot(self.data_dir, selected_task_dir=args.get("task_dir"))
+                snap = build_panel_snapshot(
+                    self.data_dir,
+                    selected_task_dir=args.get("task_dir"),
+                    conversation_id=cid or None,
+                    meta=meta,
+                )
                 sel = snap.get("selected")
                 txt = (
-                    f"LRW Bio 面板已就绪（共发现 {len(snap['tasks'])} 个任务"
-                    + (f"，当前选中: {sel['name']} [{sel['phase']}]" if sel else "")
+                    f"LRW Bio 会话面板已绑定（会话发现 {len(snap['tasks'])} 个子任务"
+                    + (f"，当前焦点: {sel['name']} [{sel['phase']}]" if sel else "")
                     + "）。"
                 )
                 return {"content": [{"type": "text", "text": txt}], "structuredContent": snap}
             if name == "panel_get_task":
-                snap = build_panel_snapshot(self.data_dir, selected_task_dir=str(args["task_dir"]))
+                snap = build_panel_snapshot(
+                    self.data_dir,
+                    selected_task_dir=str(args["task_dir"]),
+                    conversation_id=cid or None,
+                    meta=meta,
+                )
                 return {"content": [{"type": "text", "text": "已刷新任务详情"}], "structuredContent": snap}
             if name == "panel_run_brief":
-                snap = handle_run_brief(str(args["task_dir"]), str(args.get("question") or ""), self.data_dir)
-                return {"content": [{"type": "text", "text": "已生成最新 Agent 结果总结"}], "structuredContent": snap}
+                snap = handle_run_brief(
+                    str(args["task_dir"]),
+                    str(args.get("question") or ""),
+                    self.data_dir,
+                    conversation_id=cid,
+                )
+                return {"content": [{"type": "text", "text": "已生成最新状态总结"}], "structuredContent": snap}
             if name == "panel_confirm_code":
                 snap = handle_confirm_code(
                     str(args["task_dir"]),
                     str(args["action"]),
                     str(args.get("message") or ""),
                     self.data_dir,
+                    conversation_id=cid,
                 )
                 return {"content": [{"type": "text", "text": snap.get("notice", "已提交确认结果")}], "structuredContent": snap}
-            if name == "panel_add_root":
-                snap = handle_add_root(str(args["path"]), self.data_dir)
-                return {"content": [{"type": "text", "text": snap.get("notice", "已添加目录")}], "structuredContent": snap}
             if name == "panel_set_agent_model":
-                snap = handle_set_agent_model(args, self.data_dir)
+                snap = handle_set_agent_model(args, self.data_dir, conversation_id=cid)
                 return {"content": [{"type": "text", "text": snap.get("notice", "已更新模型配置")}], "structuredContent": snap}
+            if name == "panel_open_html_report":
+                snap = handle_open_html_report(
+                    str(args["path"]),
+                    str(args.get("task_dir") or ""),
+                    self.data_dir,
+                    conversation_id=cid,
+                )
+                return {"content": [{"type": "text", "text": snap.get("notice", "已打开汇报文件")}], "structuredContent": snap}
             return {
                 "isError": True,
                 "content": [{"type": "text", "text": f"未知工具: {name}"}],
@@ -620,7 +470,6 @@ class BioPanelMcpServer:
         req_id = req.get("id")
         params = req.get("params") if isinstance(req.get("params"), dict) else {}
 
-        # Notifications (no id)
         if req_id is None:
             return
 
@@ -634,7 +483,7 @@ class BioPanelMcpServer:
                         "tools": {"listChanged": False},
                         "resources": {"listChanged": False},
                     },
-                    "serverInfo": {"name": "lrw-bio-panel", "version": "1.0.2"},
+                    "serverInfo": {"name": "lrw-bio-panel", "version": "1.2.0"},
                 },
             )
             return
@@ -650,8 +499,8 @@ class BioPanelMcpServer:
                     "resources": [
                         {
                             "uri": APP_URI,
-                            "name": "LRW Bio Orchestrator Panel",
-                            "description": "Zero-context side panel for Helium Low result summaries and 10-min code walkthrough confirmation.",
+                            "name": "LRW Bio Session Panel",
+                            "description": "Session-isolated side panel for multi-agent architecture, master-detail project map, representative code view, task status, and result presentation.",
                             "mimeType": APP_MIME,
                             "_meta": {"ui": {"prefersBorder": False}},
                         }
@@ -687,9 +536,10 @@ class BioPanelMcpServer:
         if method == "tools/call":
             tname = str(params.get("name") or "")
             targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            tmeta = params.get("_meta") if isinstance(params.get("_meta"), dict) else None
 
             def _worker() -> None:
-                res = self.dispatch_tool_call(tname, targs)
+                res = self.dispatch_tool_call(tname, targs, meta=tmeta)
                 self._reply_ok(req_id, res)
 
             t = threading.Thread(target=_worker, daemon=False)
@@ -717,7 +567,7 @@ class BioPanelMcpServer:
 
 def main() -> None:
     configure_stdio_utf8()
-    p = argparse.ArgumentParser(description="LRW Bio Orchestrator Side-Pane MCP App Server")
+    p = argparse.ArgumentParser(description="LRW Bio Orchestrator Session-Scoped Side-Pane MCP App Server")
     p.add_argument("--data-dir", default=None, help="持久化面板配置目录（如 ${PLUGIN_DATA}）")
     p.add_argument("--html-path", default=None, help="可选：自定义 bio_panel.html 路径")
     args = p.parse_args()

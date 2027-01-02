@@ -54,8 +54,10 @@ from .state import (
     parse_spec_header,
     print_plugin_feedback_reminder,
     record_plugin_feedback_if_flagged,
+    register_task_for_panel,
     resolve_server_doc_path,
     save_watch_state,
+    stamp_watch_conversation_id,
 )
 from .viz import run_visual_designer_workflow
 from .walkthrough import (
@@ -89,6 +91,11 @@ def execute_workflow(task_dir: Path, args: argparse.Namespace, is_resume: bool =
     escalation_file = task_dir / "03_escalation.md"
 
     watch = load_watch_state(task_dir)
+    explicit_cid = getattr(args, "conversation_id", None)
+    stamp_watch_conversation_id(watch, explicit=explicit_cid)
+    if getattr(args, "no_co_pi", False) and not (watch.get("co_pi_review") or {}).get("completed"):
+        watch["co_pi_review"] = {"completed": False, "skipped": True, "reason": "cli_no_co_pi"}
+    register_task_for_panel(task_dir, conversation_id=explicit_cid)
     initial_phase = str(watch.get("phase") or "INIT")
     project_map_path = resolve_project_map_path(
         task_dir,
