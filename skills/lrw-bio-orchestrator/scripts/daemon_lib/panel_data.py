@@ -6,6 +6,7 @@ import base64
 import datetime as dt
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -17,11 +18,10 @@ from .agent_config import (
 from .core import (
     DEFAULT_CODE_CONFIRM_TIMEOUT_SEC,
     now_iso,
-    read_text_utf8,
 )
 from .panel_agent_outputs import build_agent_outputs_map
 from .panel_code_digest import build_final_code_view_cached as build_final_code_view
-from .panel_disk_cache import flush_panel_disk_cache
+from .panel_disk_cache import flush_panel_disk_cache, load_watch_json_cached, read_text_cached
 from .panel_session import (
     ACTIVE_RUN_PHASES as ACTIVE_BUCKET_PHASES,
     discover_session_tasks as _discover_session_tasks_full,
@@ -83,6 +83,16 @@ BUCKET_SORT_RANK = {
 }
 
 _FIGURES_CACHE: dict[tuple[str, int, float], list[dict[str, Any]]] = {}
+_HTML_DISCOVERY_CACHE: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
+_LOG_TAIL_CACHE: dict[tuple[str, int, int, str], str] = {}
+_SUMMARY_LINE_CACHE: dict[str, tuple[float, str]] = {}
+_SNAPSHOT_MEM_CACHE: dict[tuple[str, str, str, bool], tuple[float, dict[str, Any]]] = {}
+
+
+def invalidate_panel_snapshot_cache() -> None:
+    _SNAPSHOT_MEM_CACHE.clear()
+    _HTML_DISCOVERY_CACHE.clear()
+    _SUMMARY_LINE_CACHE.clear()
 
 
 def file_uri(p: Path) -> str:
@@ -161,11 +171,19 @@ def _clean_summary_line(raw: str) -> str:
 
 
 def _extract_one_line_task_summary(td: Path) -> str:
+    key = os.path.abspath(str(td))
+    use_ttl = not (os.environ.get("LRW_BIO_TASK_REGISTRY") or os.environ.get("LRW_BIO_BRAIN_DIR"))
+    now = time.time()
+    if use_ttl:
+        hit = _SUMMARY_LINE_CACHE.get(key)
+        if hit is not None and now - hit[0] < 3.0:
+            return hit[1]
+    ans = "等待立项规格书或脚本产出。"
     for fn in ("README.md", "01_spec.md", "01_method_draft.md", "00_request.md"):
         fp = td / fn
         if not fp.is_file():
             continue
-        for ln in read_text_utf8(fp, lossy=True).splitlines()[:45]:
+        for ln in read_text_cached(fp, max_chars=4096).splitlines()[:45]:
             s = ln.strip()
             if not s or s.startswith(("#", "---", "```", ">", "STATUS:", "NEED_")):
                 continue
@@ -173,13 +191,28 @@ def _extract_one_line_task_summary(td: Path) -> str:
                 continue
             clean = _clean_summary_line(s)
             if len(clean) >= 8:
-                return clean[:135] + ("…" if len(clean) > 135 else "")
-    return "等待立项规格书或脚本产出。"
+                ans = clean[:135] + ("…" if len(clean) > 135 else "")
+                break
+        if ans != "等待立项规格书或脚本产出。":
+            break
+    if use_ttl:
+        _SUMMARY_LINE_CACHE[key] = (now, ans)
+    return ans
 
 
 def discover_present_html_files(td: Path, proj_root: Path | None = None) -> list[dict[str, Any]]:
+    td_key = os.path.abspath(str(td))
+    pr_key = os.path.abspath(str(proj_root)) if proj_root is not None else ""
+    ck = (td_key, pr_key)
+    use_ttl = not (os.environ.get("LRW_BIO_TASK_REGISTRY") or os.environ.get("LRW_BIO_BRAIN_DIR"))
+    now = time.time()
+    if use_ttl:
+        hit = _HTML_DISCOVERY_CACHE.get(ck)
+        if hit is not None and now - hit[0] < 3.0:
+            return hit[1]
+
     found: list[dict[str, Any]] = []
-    seen: set[Path] = set()
+    seen: set[str] = set()
 
     def _scan_dir(base: Path, scope: str, subdirs: tuple[str, ...]) -> None:
         if not base.is_dir():
@@ -190,22 +223,26 @@ def discover_present_html_files(td: Path, proj_root: Path | None = None) -> list
             if sub.is_dir():
                 cands.extend(sorted(sub.glob("*.html")))
         for hp in cands:
-            rp = hp.resolve()
-            if rp in seen or rp.name.startswith(".") or rp.name == "bio_panel.html":
+            rp_str = os.path.abspath(str(hp))
+            if rp_str in seen or hp.name.startswith(".") or hp.name == "bio_panel.html":
                 continue
-            seen.add(rp)
+            seen.add(rp_str)
+            rp = Path(rp_str)
             found.append({
                 "label": rp.name,
-                "path": str(rp),
+                "path": rp_str,
                 "uri": file_uri(rp),
                 "size_kb": round(rp.stat().st_size / 1024.0, 1),
                 "scope": scope,
             })
 
-    _scan_dir(td, "task", ("docs", "results", "figures", "reports", "presentation"))
-    if proj_root is not None and proj_root.resolve() != td.resolve():
-        _scan_dir(proj_root.resolve(), "project", ("docs", "reports", "presentation", "present", "html"))
-    return found[:12]
+    _scan_dir(Path(td_key), "task", ("docs", "results", "figures", "reports", "presentation"))
+    if pr_key and pr_key != td_key:
+        _scan_dir(Path(pr_key), "project", ("docs", "reports", "presentation", "present", "html"))
+    res = found[:12]
+    if use_ttl:
+        _HTML_DISCOVERY_CACHE[ck] = (now, res)
+    return res
 
 
 def discover_result_figures(td: Path, inline_limit: int = 3) -> list[dict[str, Any]]:
@@ -236,7 +273,7 @@ def discover_result_figures(td: Path, inline_limit: int = 3) -> list[dict[str, A
         ext = rp.suffix.lower()
         sz = rp.stat().st_size
         preview_uri = ""
-        if ext in (".png", ".webp") and sz <= 920_000 and inlined < inline_limit:
+        if ext in (".png", ".webp") and sz <= 320_000 and inlined < inline_limit:
             mime = "image/png" if ext == ".png" else "image/webp"
             preview_uri = f"data:{mime};base64,{base64.b64encode(rp.read_bytes()).decode('ascii')}"
             inlined += 1
@@ -256,19 +293,41 @@ def discover_result_figures(td: Path, inline_limit: int = 3) -> list[dict[str, A
 
 def _collect_recent_log_tail(td: Path, watch: dict[str, Any]) -> str:
     state_dir = td / "state"
-    chunks: list[str] = []
     lp = watch.get("last_poll") if isinstance(watch.get("last_poll"), dict) else {}
+    checked_at = str(lp.get("checked_at") or "")
+    live_log = state_dir / "daemon_live.log"
+    chosen_log: Path | None = None
+    if live_log.is_file():
+        chosen_log = live_log
+    else:
+        err_logs = sorted(state_dir.glob("err_attempt_*.log"))
+        if err_logs:
+            chosen_log = err_logs[-1]
+
+    log_path_s = os.path.abspath(str(chosen_log)) if chosen_log is not None else ""
+    mt_ns = 0
+    sz = 0
+    if chosen_log is not None:
+        try:
+            st = os.stat(log_path_s)
+            mt_ns = st.st_mtime_ns
+            sz = st.st_size
+        except OSError:
+            chosen_log = None
+
+    ck = (log_path_s, mt_ns, sz, checked_at)
+    hit = _LOG_TAIL_CACHE.get(ck)
+    if hit is not None:
+        return hit
+
+    chunks: list[str] = []
     if lp.get("status"):
         sig_s = f" | signatures={lp['signatures']}" if lp.get("signatures") else ""
         node_s = f" | node={lp['hostname']}" if lp.get("hostname") else ""
-        chunks.append(f"[最近轮询 @ {lp.get('checked_at', '')}] status={lp.get('status')}{node_s}{sig_s}")
+        chunks.append(f"[最近轮询 @ {checked_at}] status={lp.get('status')}{node_s}{sig_s}")
 
-    live_log = state_dir / "daemon_live.log"
-    err_logs = sorted(state_dir.glob("err_attempt_*.log"))
-    chosen_log = live_log if live_log.is_file() else (err_logs[-1] if err_logs else None)
-    if chosen_log is not None and chosen_log.is_file():
+    if chosen_log is not None:
         try:
-            sz = chosen_log.stat().st_size
             with chosen_log.open("rb") as fh:
                 if sz > 24_000:
                     fh.seek(sz - 24_000)
@@ -278,7 +337,11 @@ def _collect_recent_log_tail(td: Path, watch: dict[str, Any]) -> str:
                 chunks.append(f"--- {chosen_log.name} ---\n{denoised}")
         except Exception:
             pass
-    return "\n\n".join(chunks)
+    out = "\n\n".join(chunks)
+    if len(_LOG_TAIL_CACHE) > 96:
+        _LOG_TAIL_CACHE.clear()
+    _LOG_TAIL_CACHE[ck] = out
+    return out
 
 
 def build_task_detail_payload(
@@ -288,8 +351,8 @@ def build_task_detail_payload(
     session_has_co_pi: bool = False,
     co_pi_excerpt: str = "",
 ) -> dict[str, Any]:
-    td = td.resolve()
-    w = load_watch_state(td)
+    td = Path(os.path.abspath(str(td)))
+    w = load_watch_json_cached(td)
     phase = str(w.get("phase") or ("SPEC_READY" if (td / "01_spec.md").is_file() else "INIT")).upper()
     tgt = w.get("target") or {}
     rec = w.get("receipt") or {}
@@ -311,7 +374,7 @@ def build_task_detail_payload(
             remaining_sec = DEFAULT_CODE_CONFIRM_TIMEOUT_SEC
 
     brief_file = td / "state" / "latest_brief.md"
-    brief_text = read_text_utf8(brief_file, lossy=True).strip()[:12000] if brief_file.is_file() else ""
+    brief_text = read_text_cached(brief_file).strip()[:12000] if brief_file.is_file() else ""
     brief_mtime = (
         dt.datetime.fromtimestamp(brief_file.stat().st_mtime).astimezone().isoformat(timespec="seconds")
         if brief_file.is_file()
@@ -319,11 +382,11 @@ def build_task_detail_payload(
     )
 
     readme_file = td / "README.md"
-    readme_txt = read_text_utf8(readme_file, lossy=True).strip()[:14000] if readme_file.is_file() else ""
+    readme_txt = read_text_cached(readme_file).strip()[:14000] if readme_file.is_file() else ""
     audit_file = td / "02_audit_result.md"
-    audit_txt = read_text_utf8(audit_file, lossy=True).strip()[:10000] if audit_file.is_file() else ""
+    audit_txt = read_text_cached(audit_file).strip()[:10000] if audit_file.is_file() else ""
     esc_file = td / "03_escalation.md"
-    esc_txt = read_text_utf8(esc_file, lossy=True).strip()[:4000] if esc_file.is_file() else ""
+    esc_txt = read_text_cached(esc_file).strip()[:4000] if esc_file.is_file() else ""
 
     spec_file = td / "01_spec.md"
     spec_meta = parse_spec_header(spec_file) if spec_file.is_file() else {}
@@ -453,6 +516,14 @@ def build_panel_snapshot(
         host_project_id=host_project_id,
         manual_switch_able=manual_switch_able,
     )
+    use_snap_ttl = not (os.environ.get("LRW_BIO_TASK_REGISTRY") or os.environ.get("LRW_BIO_BRAIN_DIR"))
+    snap_ck = (eff_cid, str(selected_task_dir or ""), str(host_project_id or ""), bool(manual_switch_able))
+    now_ts = time.time()
+    if use_snap_ttl:
+        hit_snap = _SNAPSHOT_MEM_CACHE.get(snap_ck)
+        if hit_snap is not None and now_ts - hit_snap[0] < 1.2:
+            return hit_snap[1]
+
     tasks, proj_root, session_has_co_pi, co_pi_excerpt = _discover_session_tasks_full(
         conversation_id=eff_cid,
         hint_task_dir=selected_task_dir,
@@ -461,19 +532,19 @@ def build_panel_snapshot(
 
     pm_file: Path | None = None
     if proj_root and (proj_root / "PROJECT_MAP.md").is_file():
-        pm_file = (proj_root / "PROJECT_MAP.md").resolve()
+        pm_file = Path(os.path.abspath(str(proj_root / "PROJECT_MAP.md")))
     elif tasks:
         cand_pm = resolve_project_map_path(tasks[0])
         if cand_pm.is_file():
-            pm_file = cand_pm.resolve()
-            proj_root = pm_file.parent.resolve()
-    pm_text = read_text_utf8(pm_file, lossy=True).strip()[:12000] if (pm_file and pm_file.is_file()) else ""
+            pm_file = Path(os.path.abspath(str(cand_pm)))
+            proj_root = Path(os.path.abspath(str(pm_file.parent)))
+    pm_text = read_text_cached(pm_file).strip()[:12000] if (pm_file and pm_file.is_file()) else ""
 
     raw_items: list[tuple[tuple[int, int, str], dict[str, Any], Path]] = []
     server_running_dirs: list[Path] = []
 
     for idx, td in enumerate(tasks):
-        w = load_watch_state(td)
+        w = load_watch_json_cached(td)
         phase = str(w.get("phase") or ("SPEC_READY" if (td / "01_spec.md").is_file() else "INIT")).upper()
         tgt = w.get("target") or {}
         rec = w.get("receipt") or {}
@@ -527,7 +598,7 @@ def build_panel_snapshot(
         waiting = next((Path(it["task_dir"]) for it in items if it["waiting_confirm"]), None)
         chosen = waiting or ordered_paths[0]
 
-    chosen_watch = load_watch_state(chosen) if chosen is not None else {}
+    chosen_watch = load_watch_json_cached(chosen) if chosen is not None else {}
     detail = (
         build_task_detail_payload(
             chosen,
@@ -541,10 +612,10 @@ def build_panel_snapshot(
 
     running_paths = [Path(it["task_dir"]) for it in items if it["bucket"] == "running"]
     focus_for_active = running_paths if running_paths else ordered_paths[:6]
-    ov_code_list = [build_final_code_view(p, load_watch_state(p)) for p in focus_for_active]
+    ov_code_list = [build_final_code_view(p, load_watch_json_cached(p)) for p in focus_for_active]
     ov_status_list = []
     for p in focus_for_active:
-        pw = load_watch_state(p)
+        pw = load_watch_json_cached(p)
         ptgt = pw.get("target") or {}
         prec = pw.get("receipt") or {}
         ov_status_list.append({
@@ -567,7 +638,7 @@ def build_panel_snapshot(
     ]
     for obf in ov_brief_candidates:
         if obf.is_file():
-            ov_brief_text = read_text_utf8(obf, lossy=True).strip()[:14000]
+            ov_brief_text = read_text_cached(obf).strip()[:14000]
             ov_brief_mtime = dt.datetime.fromtimestamp(obf.stat().st_mtime).astimezone().isoformat(timespec="seconds")
             break
 
@@ -578,7 +649,7 @@ def build_panel_snapshot(
         if rf.is_file():
             completed_summaries.append({
                 "name": p.name,
-                "excerpt": "\n".join(read_text_utf8(rf, lossy=True).strip().splitlines()[:32]),
+                "excerpt": "\n".join(read_text_cached(rf, max_chars=6000).strip().splitlines()[:32]),
                 "uri": file_uri(rf),
                 "path": str(rf),
             })
@@ -618,7 +689,7 @@ def build_panel_snapshot(
     }
 
     flush_panel_disk_cache()
-    return {
+    snap_out = {
         "generated_at": now_iso(),
         "conversation_id": eff_cid,
         "cid_confirmed": cid_confirmed,
@@ -630,3 +701,8 @@ def build_panel_snapshot(
         "pipeline": compute_pipeline_stages_state(chosen_watch, chosen, session_has_co_pi=session_has_co_pi),
         "agent_system": build_agent_roster_snapshot(chosen, chosen_watch, session_has_co_pi=session_has_co_pi),
     }
+    if use_snap_ttl:
+        if len(_SNAPSHOT_MEM_CACHE) > 24:
+            _SNAPSHOT_MEM_CACHE.clear()
+        _SNAPSHOT_MEM_CACHE[snap_ck] = (time.time(), snap_out)
+    return snap_out

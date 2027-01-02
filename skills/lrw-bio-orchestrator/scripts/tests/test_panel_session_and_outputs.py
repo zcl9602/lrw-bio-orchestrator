@@ -58,6 +58,14 @@ class TestPanelSessionAndAgentOutputs(unittest.TestCase):
         self.assertIn('data-map-filter="error"', client_js)
         self.assertIn("kpi-pill-on", bundled_html)
 
+        # 5. Zero-lag Frame-0 boot snapshot, autoResize: false, webMcpBridge: false, and zero SVG <feDropShadow> filters
+        self.assertIn("__LRW_BOOT_SNAP__", client_js)
+        self.assertIn("autoResize: false", client_js)
+        self.assertIn("webMcpBridge: false", client_js)
+        self.assertNotIn("feDropShadow", client_js)
+        self.assertNotIn("feDropShadow", bundled_html)
+        self.assertNotIn("1500", client_js.split("app.connect()")[1])
+
     def test_verkko_array_command_semantic_scripts_no_smoke_and_inline_file_preview(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
-from .core import read_text_utf8
+from .panel_disk_cache import read_text_cached
 from .walkthrough import WALKTHROUGH_FILENAME
 
 
 def _file_link(label: str, path: Path) -> dict[str, str]:
-    rp = path.resolve()
+    rp = Path(os.path.abspath(str(path)))
     return {"label": label, "path": str(rp), "uri": rp.as_uri()}
 
 
@@ -64,7 +65,7 @@ def build_agent_outputs_map(
             for k in empty_keys
         }
 
-    td = td.resolve()
+    td = Path(os.path.abspath(str(td)))
     state_dir = td / "state"
 
     # 1. 总架构师 (bio-architect)
@@ -84,19 +85,19 @@ def build_agent_outputs_map(
         arch_sections.append({
             "title": "01_spec.md · 立项规格书与命令蓝图",
             "kind": "markdown",
-            "content": read_text_utf8(spec_f, lossy=True).strip()[:12000],
+            "content": read_text_cached(spec_f).strip()[:12000],
         })
     elif draft_f.is_file():
         arch_sections.append({
             "title": "01_method_draft.md · 方法学细节草案",
             "kind": "markdown",
-            "content": read_text_utf8(draft_f, lossy=True).strip()[:10000],
+            "content": read_text_cached(draft_f).strip()[:10000],
         })
     if esc_f.is_file():
         arch_sections.append({
             "title": "03_escalation.md · 熔断/异常架构诊断",
             "kind": "markdown",
-            "content": read_text_utf8(esc_f, lossy=True).strip()[:6000],
+            "content": read_text_cached(esc_f).strip()[:6000],
         })
 
     # 2. 异构红队 Co-PI (bio-co-pi)
@@ -110,7 +111,7 @@ def build_agent_outputs_map(
     copi_src = ""
     for lbl, fp in copi_candidates:
         if fp.is_file():
-            copi_md = read_text_utf8(fp, lossy=True).strip()[:10000]
+            copi_md = read_text_cached(fp).strip()[:10000]
             copi_src = lbl
             break
     if not copi_md and co_pi_transcript_excerpt:
@@ -119,7 +120,7 @@ def build_agent_outputs_map(
     if not copi_md:
         for fn in (draft_f, spec_f):
             if fn.is_file():
-                ext = _extract_co_pi_notes_from_markdown(read_text_utf8(fn, lossy=True))
+                ext = _extract_co_pi_notes_from_markdown(read_text_cached(fn))
                 if ext:
                     copi_md = ext[:8000]
                     copi_src = f"{fn.name} 互审章节"
@@ -167,7 +168,7 @@ def build_agent_outputs_map(
     rev_sections: list[dict[str, Any]] = []
     rev_verdict = "待审核"
     if rev_f.is_file():
-        rev_txt = read_text_utf8(rev_f, lossy=True).strip()
+        rev_txt = read_text_cached(rev_f).strip()
         first_ln = rev_txt.splitlines()[0].strip() if rev_txt else ""
         if "APPROVED" in first_ln.upper():
             rev_verdict = "APPROVED"
@@ -179,7 +180,7 @@ def build_agent_outputs_map(
             "content": rev_txt[:12000],
         })
     elif sha_f.is_file() or watch.get("approved_sha256"):
-        sha_val = str(watch.get("approved_sha256") or read_text_utf8(sha_f, lossy=True).strip())[:16]
+        sha_val = str(watch.get("approved_sha256") or read_text_cached(sha_f).strip())[:16]
         rev_verdict = f"已签发 · {sha_val}"
         rev_sections.append({
             "title": "签发状态",
@@ -214,13 +215,13 @@ def build_agent_outputs_map(
         aud_sections.append({
             "title": "02_audit_result.md · 终审科学验收意见",
             "kind": "markdown",
-            "content": read_text_utf8(audit_f, lossy=True).strip()[:10000],
+            "content": read_text_cached(audit_f).strip()[:10000],
         })
     if readme_f.is_file():
         aud_sections.append({
             "title": "README.md · 阶段归档结论报告",
             "kind": "markdown",
-            "content": read_text_utf8(readme_f, lossy=True).strip()[:12000],
+            "content": read_text_cached(readme_f).strip()[:12000],
         })
 
     # 7. CNS 顶刊美工 (bio-visual-designer)
@@ -243,7 +244,7 @@ def build_agent_outputs_map(
         viz_sections.append({
             "title": "VISUAL_DESIGN_NOTES.md · 图表设计说明",
             "kind": "markdown",
-            "content": read_text_utf8(viz_notes_f, lossy=True).strip()[:10000],
+            "content": read_text_cached(viz_notes_f).strip()[:10000],
         })
 
     return {

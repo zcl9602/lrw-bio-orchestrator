@@ -29,11 +29,14 @@ from daemon_lib.core import (
     read_text_utf8,
     utf8_child_env,
 )
+from daemon_lib.panel_code_digest import build_final_code_view_cached
 from daemon_lib.panel_data import (
     build_panel_snapshot,
     discover_session_tasks,
+    invalidate_panel_snapshot_cache,
     is_task_daemon_alive,
 )
+from daemon_lib.panel_disk_cache import flush_panel_disk_cache, load_watch_json_cached, read_text_cached
 from daemon_lib.panel_session import project_root_of_task, resolve_session_and_candidates
 from daemon_lib.state import (
     calc_scripts_sha256,
@@ -470,21 +473,55 @@ class BioPanelMcpServer:
         self._write_lock = threading.Lock()
         self._snap_lock = threading.RLock()
         self._first_call_seen = False
+        self._hot_boot_js: str = ""
+        self._last_active_cid: str = ""
         self._workers: list[threading.Thread] = []
         if not (os.environ.get("LRW_BIO_TASK_REGISTRY") or os.environ.get("LRW_BIO_BRAIN_DIR")):
-            threading.Thread(target=self._prewarm_caches, daemon=True).start()
+            threading.Thread(target=self._background_hot_keeper, daemon=True).start()
 
-    def _prewarm_caches(self) -> None:
-        # 错开 250ms：若服务因用户点击 open_bio_panel 刚被拉起，直接让位给主请求，杜绝冷启动双线程抢盘
-        time.sleep(0.25)
-        if self._first_call_seen:
+    def _encode_boot_js(self, snap: dict[str, Any]) -> str:
+        return (
+            json.dumps(snap, ensure_ascii=False)
+            .replace("<", "\\u003c")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+
+    def _record_hot_snap(self, snap: dict[str, Any]) -> None:
+        if not snap or snap.get("error"):
             return
+        cid = str(snap.get("conversation_id") or "").strip()
+        if cid:
+            self._last_active_cid = cid
         try:
-            with self._snap_lock:
-                if not self._first_call_seen:
-                    build_panel_snapshot(self.data_dir)
+            self._hot_boot_js = self._encode_boot_js(snap)
         except Exception:
             pass
+
+    def _background_hot_keeper(self) -> None:
+        """后台常驻保持内存热快照与全子任务代码摘要最新，使打开面板及点击任意历史子任务均为 <2ms 零等待。"""
+        time.sleep(0.08)
+        warmed_task_dirs: set[str] = set()
+        while True:
+            try:
+                with self._snap_lock:
+                    snap = build_panel_snapshot(
+                        self.data_dir,
+                        conversation_id=self._last_active_cid or None,
+                        manual_switch_able=bool(self._last_active_cid),
+                    )
+                    self._record_hot_snap(snap)
+                for t_item in (snap.get("tasks") or []):
+                    tdir = str(t_item.get("task_dir") or "")
+                    if tdir and tdir not in warmed_task_dirs:
+                        p = Path(tdir)
+                        if p.is_dir():
+                            build_final_code_view_cached(p, load_watch_json_cached(p))
+                            warmed_task_dirs.add(tdir)
+                flush_panel_disk_cache()
+            except Exception:
+                pass
+            time.sleep(3.5)
 
     def _send(self, msg: dict[str, Any]) -> None:
         line = json.dumps(msg, ensure_ascii=False)
@@ -501,7 +538,23 @@ class BioPanelMcpServer:
     def _load_html(self) -> str:
         if not self.html_path.is_file():
             return "<!doctype html><html><body><p>bio_panel.html not found.</p></body></html>"
-        return read_text_utf8(self.html_path, lossy=True)
+        tpl = read_text_cached(self.html_path)
+        boot_js = self._hot_boot_js
+        if not boot_js and not (os.environ.get("LRW_BIO_TASK_REGISTRY") or os.environ.get("LRW_BIO_BRAIN_DIR")):
+            try:
+                with self._snap_lock:
+                    snap = build_panel_snapshot(self.data_dir)
+                    self._record_hot_snap(snap)
+                    boot_js = self._hot_boot_js
+            except Exception:
+                boot_js = ""
+        if boot_js:
+            return tpl.replace(
+                '<div id="app"></div>',
+                f'<script>window.__LRW_BOOT_SNAP__={boot_js};</script><div id="app"></div>',
+                1,
+            )
+        return tpl
 
     def dispatch_tool_call(
         self,
@@ -524,6 +577,7 @@ class BioPanelMcpServer:
                         host_project_id=host_pid,
                         manual_switch_able=manual_sw,
                     )
+                    self._record_hot_snap(snap)
                 sel = snap.get("selected")
                 txt = (
                     f"LRW Bio 会话面板已绑定（当前会话项目共 {len(snap['tasks'])} 个任务"
@@ -541,6 +595,7 @@ class BioPanelMcpServer:
                         host_project_id=host_pid,
                         manual_switch_able=manual_sw,
                     )
+                    self._record_hot_snap(snap)
                 return {"content": [{"type": "text", "text": "已刷新任务详情"}], "structuredContent": snap}
 
             cid, cid_confirmed, _ = resolve_session_and_candidates(
@@ -558,6 +613,7 @@ class BioPanelMcpServer:
                 )
                 return {"content": [{"type": "text", "text": "已读取文件预览"}], "structuredContent": fprev}
             if name == "panel_run_brief":
+                invalidate_panel_snapshot_cache()
                 snap = handle_run_brief(
                     str(args.get("task_dir") or ""),
                     str(args.get("question") or ""),
@@ -565,8 +621,10 @@ class BioPanelMcpServer:
                     conversation_id=cid,
                     scope=str(args.get("scope") or "task"),
                 )
+                self._record_hot_snap(snap)
                 return {"content": [{"type": "text", "text": "已刷新状态总结"}], "structuredContent": snap}
             if name == "panel_confirm_code":
+                invalidate_panel_snapshot_cache()
                 snap = handle_confirm_code(
                     str(args["task_dir"]),
                     str(args["action"]),
@@ -574,9 +632,12 @@ class BioPanelMcpServer:
                     self.data_dir,
                     conversation_id=cid if cid_confirmed else "",
                 )
+                self._record_hot_snap(snap)
                 return {"content": [{"type": "text", "text": snap.get("notice", "已提交确认结果")}], "structuredContent": snap}
             if name == "panel_set_agent_model":
+                invalidate_panel_snapshot_cache()
                 snap = handle_set_agent_model(args, self.data_dir, conversation_id=cid if cid_confirmed else "")
+                self._record_hot_snap(snap)
                 return {"content": [{"type": "text", "text": snap.get("notice", "已更新模型配置")}], "structuredContent": snap}
             if name == "panel_open_html_report":
                 snap = handle_open_html_report(

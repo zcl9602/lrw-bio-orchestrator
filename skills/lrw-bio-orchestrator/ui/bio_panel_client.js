@@ -13,9 +13,9 @@ const PASSTHROUGH_SCHEMA = {
 };
 
 const app = new App(
-  { name: "LRW Bio Session Panel", version: "1.5.0" },
+  { name: "LRW Bio Session Panel", version: "1.6.0" },
   {},
-  { autoResize: true }
+  { autoResize: false, webMcpBridge: false }
 );
 
 let state = {
@@ -374,7 +374,7 @@ function extractHostContextHints(ctx) {
   }
 }
 
-function applySnapshot(snap, preserveScroll = false, fromBackgroundPoll = false) {
+function applySnapshot(snap, preserveScroll = false, fromBackgroundPoll = false, isBootPreview = false) {
   if (!snap || typeof snap !== "object") return;
   if (snap.error) {
     state.error = String(snap.error);
@@ -383,7 +383,7 @@ function applySnapshot(snap, preserveScroll = false, fromBackgroundPoll = false)
   }
 
   const newDigest = computeSnapshotDigest(snap);
-  if (fromBackgroundPoll && state.initialLoaded && newDigest === state.lastDigest) {
+  if ((fromBackgroundPoll || !isBootPreview) && state.initialLoaded && newDigest === state.lastDigest) {
     return;
   }
   state.lastDigest = newDigest;
@@ -391,7 +391,7 @@ function applySnapshot(snap, preserveScroll = false, fromBackgroundPoll = false)
   state.error = "";
   if (snap.notice) state.notice = String(snap.notice);
 
-  if (snap.cid_confirmed && snap.conversation_id) {
+  if (!isBootPreview && snap.cid_confirmed && snap.conversation_id) {
     state.conversationId = String(snap.conversation_id);
     state.cidConfirmed = true;
     persistSessionBinding(state.conversationId, state.agentLockedCid);
@@ -677,7 +677,8 @@ function renderArchitectureCanvas() {
 
       return `
         <g class="arch-node ${isSel ? "arch-sel" : ""}" data-agent-node="${esc(n.key)}">
-          <rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="12" class="arch-card ${isSubjRun ? "arch-card-run" : ""}" filter="${isSubjRun ? "url(#srv-glow)" : "url(#card-elev)"}" />
+          ${isSubjRun ? `<rect x="${n.x - 2.5}" y="${n.y - 2.5}" width="${n.w + 5}" height="${n.h + 5}" rx="14" class="arch-halo-run" />` : `<rect x="${n.x}" y="${n.y + 2}" width="${n.w}" height="${n.h}" rx="12" class="arch-shadow" />`}
+          <rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="12" class="arch-card ${isSubjRun ? "arch-card-run" : ""}" />
           <rect x="${n.x + 1}" y="${n.y + 12}" width="4" height="${n.h - 24}" rx="2" fill="${isSubjRun ? "#10B981" : acc}" />
           ${isSubjRun ? `<circle cx="${n.x + n.w - 14}" cy="${n.y + 15}" r="4" class="subj-live-dot" />` : ""}
           ${renderArchBadgeSvg(n.key, n.x + 14, n.y + 24, false)}
@@ -699,7 +700,8 @@ function renderArchitectureCanvas() {
 
   const serverCardSvg = `
     <g class="arch-node arch-srv ${isSrvRunning ? "arch-srv-on" : ""}" id="svg-server-node" tabindex="0" role="button" aria-label="计算服务器（点击查看运行状态）">
-      <rect x="${srvBox.x}" y="${srvBox.y}" width="${srvBox.w}" height="${srvBox.h}" rx="12" class="arch-card ${isSrvRunning ? "arch-card-run" : ""}" filter="${isSrvRunning ? "url(#srv-glow)" : "url(#card-elev)"}" />
+      ${isSrvRunning ? `<rect x="${srvBox.x - 2.5}" y="${srvBox.y - 2.5}" width="${srvBox.w + 5}" height="${srvBox.h + 5}" rx="14" class="arch-halo-run" />` : `<rect x="${srvBox.x}" y="${srvBox.y + 2}" width="${srvBox.w}" height="${srvBox.h}" rx="12" class="arch-shadow" />`}
+      <rect x="${srvBox.x}" y="${srvBox.y}" width="${srvBox.w}" height="${srvBox.h}" rx="12" class="arch-card ${isSrvRunning ? "arch-card-run" : ""}" />
       <rect x="${srvBox.x + 1}" y="${srvBox.y + 12}" width="4" height="${srvBox.h - 24}" rx="2" fill="${isSrvRunning ? "#10B981" : "#64748B"}" />
       ${isSrvRunning ? `<circle cx="${srvBox.x + srvBox.w - 14}" cy="${srvBox.y + 15}" r="4" class="subj-live-dot" />` : ""}
       ${renderArchBadgeSvg("server", srvBox.x + 14, srvBox.y + 24, isSrvRunning)}
@@ -721,12 +723,6 @@ function renderArchitectureCanvas() {
       </div>
       <svg class="topo-svg" viewBox="0 0 640 496" preserveAspectRatio="xMidYMid meet" role="img" aria-label="多 Agent 协作架构图">
         <defs>
-          <filter id="card-elev" x="-6%" y="-6%" width="112%" height="118%">
-            <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0f172a" flood-opacity="0.07" />
-          </filter>
-          <filter id="srv-glow" x="-12%" y="-12%" width="124%" height="128%">
-            <feDropShadow dx="0" dy="0" stdDeviation="5.5" flood-color="#10b981" flood-opacity="0.34" />
-          </filter>
           <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.8" markerHeight="5.8" orient="auto-start-reverse">
             <path d="M 1 2 L 9 5 L 1 8 z" class="arr-fill" />
           </marker>
@@ -2058,21 +2054,32 @@ app.addEventListener("hostcontextchanged", (ctx) => {
 });
 
 (async () => {
-  render(false);
+  // 第 0 帧零 IPC 等待直出：服务端在 resources/read 中预注入了热快照，打开瞬间即完整渲染真实数据，彻底消除白屏/空壳停顿
+  const bootSnap = typeof window !== "undefined" ? window.__LRW_BOOT_SNAP__ : null;
+  const bootCid = bootSnap && typeof bootSnap === "object" ? String(bootSnap.conversation_id || "") : "";
+  if (bootSnap && typeof bootSnap === "object" && !bootSnap.error) {
+    applySnapshot(bootSnap, false, false, true);
+  } else {
+    render(false);
+  }
   try {
     await app.connect();
     const ctx = app.getHostContext();
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     extractHostContextHints(ctx);
-    // 仅在宿主完全未下发 toolinput/toolresult 时兜底拉取一次，绝不在 open_bio_panel 执行途中并发重发
+    // 若当前视图已绑定特定项目且与预注入快照不同，立即 0ms 切换，无需等待任何定时器
+    if (state.cidConfirmed && state.conversationId && state.conversationId !== bootCid && app.getHostCapabilities()?.serverTools) {
+      callAppTool("panel_list_tasks", { conversation_id: state.conversationId }, true).catch(() => {});
+      return;
+    }
     setTimeout(async () => {
       if (!state.initialLoaded && !hostToolFlowSeen && app.getHostCapabilities()?.serverTools) {
         try {
           await callAppTool("panel_list_tasks", {});
         } catch (_e) {}
       }
-    }, 1500);
+    }, 35);
   } catch (err) {
     state.error = `连接宿主失败: ${err?.message || err}`;
     render(false);

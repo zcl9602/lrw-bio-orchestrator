@@ -14,6 +14,49 @@ _LOCK = threading.RLock()
 _LOADED = False
 _DIRTY = False
 _STORE: dict[str, dict[str, Any]] = {"transcripts": {}, "code_views": {}}
+_TEXT_MEM_CACHE: dict[str, tuple[int, int, str]] = {}
+_JSON_MEM_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+
+
+def read_text_cached(fp: Path, *, max_chars: int = 0) -> str:
+    """按 (abspath, st_mtime_ns, st_size) 内存缓存文本读取，未变更文件 0 磁盘读取（~0.005ms）。"""
+    s = os.path.abspath(str(fp))
+    try:
+        st = os.stat(s)
+    except OSError:
+        return ""
+    hit = _TEXT_MEM_CACHE.get(s)
+    if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+        txt = hit[2]
+    else:
+        txt = read_text_utf8(Path(s), lossy=True)
+        if len(_TEXT_MEM_CACHE) > 320:
+            _TEXT_MEM_CACHE.clear()
+        _TEXT_MEM_CACHE[s] = (st.st_mtime_ns, st.st_size, txt)
+    return txt[:max_chars] if max_chars > 0 else txt
+
+
+def load_watch_json_cached(task_dir: Path) -> dict[str, Any]:
+    """按 (st_mtime_ns, st_size) 内存缓存 job_watch.json 解析，消除单次快照内 20+ 次重复 JSON 反序列化。"""
+    td_abs = os.path.abspath(str(task_dir))
+    wf = os.path.join(td_abs, "state", "job_watch.json")
+    try:
+        st = os.stat(wf)
+    except OSError:
+        return {"task_dir": td_abs, "phase": "INIT", "attempt": 0, "updated_at": ""}
+    hit = _JSON_MEM_CACHE.get(wf)
+    if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+        return dict(hit[2])
+    try:
+        doc = json.loads(Path(wf).read_text(encoding="utf-8-sig"))
+        if not isinstance(doc, dict):
+            doc = {"task_dir": td_abs, "phase": "INIT", "attempt": 0, "updated_at": ""}
+    except Exception:
+        doc = {"task_dir": td_abs, "phase": "INIT", "attempt": 0, "updated_at": ""}
+    if len(_JSON_MEM_CACHE) > 256:
+        _JSON_MEM_CACHE.clear()
+    _JSON_MEM_CACHE[wf] = (st.st_mtime_ns, st.st_size, doc)
+    return dict(doc)
 
 
 def _is_isolated_test_env() -> bool:
