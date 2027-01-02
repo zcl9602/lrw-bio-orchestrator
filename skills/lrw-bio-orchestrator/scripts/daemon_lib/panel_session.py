@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from .core import read_text_utf8
+from .core import IS_WINDOWS, read_text_utf8
 from .project_map import resolve_project_map_path
 from .state import (
     detect_current_conversation_id,
@@ -32,6 +32,9 @@ _PATH_TOKEN_RE = re.compile(
 _TASK_SERIES_PREFIX_RE = re.compile(r"^(\d{8}[_-][A-Za-z0-9]+)[_-]")
 
 _LS_CACHE: dict[str, Any] = {"ts": 0.0, "by_id": {}}
+_CANDIDATES_CACHE: dict[str, Any] = {"ts": 0.0, "pid": "", "items": []}
+_PATH_NORM_CACHE: dict[str, Path | None] = {}
+_TRANSCRIPT_SCAN_CACHE: dict[tuple[str, bool, float, int, float], dict[str, Any]] = {}
 
 
 def is_task_dir(p: Path) -> bool:
@@ -161,8 +164,15 @@ def _is_interactive_root_conversation(conv_dir: Path, child_ids: set[str]) -> bo
 
 
 def _normalize_candidate_path(raw: str) -> Path | None:
+    if raw in _PATH_NORM_CACHE:
+        return _PATH_NORM_CACHE[raw]
     s = raw.strip().rstrip(".,;:'\"`)]}>\\/")
     if not s:
+        _PATH_NORM_CACHE[raw] = None
+        return None
+    # Windows 下直接跳过 POSIX 远端集群路径，避免数千次无效 Win32 CreateFile 阻塞启动
+    if IS_WINDOWS and s.startswith("/") and not s.startswith("//"):
+        _PATH_NORM_CACHE[raw] = None
         return None
     if s.startswith("file:///"):
         try:
@@ -172,17 +182,22 @@ def _normalize_candidate_path(raw: str) -> Path | None:
                 p_str = p_str[1:]
             s = p_str
         except Exception:
+            _PATH_NORM_CACHE[raw] = None
             return None
     # 彻底还原多层 JSON 转义反斜杠（如 C:\\\\workspace\\\\project\\\\... -> C:\workspace\project\...）
     if re.match(r"^[A-Za-z]:\\", s):
         s = re.sub(r"\\{2,}", r"\\", s).rstrip("\\\"'")
+    res: Path | None = None
     try:
         p = Path(s).expanduser()
         if p.exists():
-            return p.resolve()
+            res = p.resolve()
     except Exception:
-        return None
-    return None
+        res = None
+    if len(_PATH_NORM_CACHE) > 4096:
+        _PATH_NORM_CACHE.clear()
+    _PATH_NORM_CACHE[raw] = res
+    return res
 
 
 def project_root_of_task(td: Path) -> Path:
@@ -282,8 +297,8 @@ def _extract_co_pi_subagent_review(brain: Path, conv_root: Path) -> str:
     return "\n\n---\n\n".join(excerpts[:3])
 
 
-def scan_conversation_transcript_context(conversation_id: str) -> dict[str, Any]:
-    """扫描指定会话的 transcript 与后台运行日志，返回该会话内的真实生信任务与上下文特征。"""
+def scan_conversation_transcript_context(conversation_id: str, *, fast_only: bool = False) -> dict[str, Any]:
+    """扫描指定会话的 transcript 与后台运行日志（带 mtime/size 内存缓存，命中耗时 < 0.1 ms）。"""
     empty = {
         "tasks": [],
         "proj_roots": [],
@@ -300,43 +315,56 @@ def scan_conversation_transcript_context(conversation_id: str) -> dict[str, Any]
         return empty
 
     files_to_scan: list[Path] = []
-    max_mtime = 0.0
+    main_mtime = 0.0
+    main_size = 0
+    max_tlog_mtime = 0.0
     main_tr = conv_root / ".system_generated" / "logs" / "transcript.jsonl"
     if main_tr.is_file():
         files_to_scan.append(main_tr)
         try:
-            max_mtime = max(max_mtime, main_tr.stat().st_mtime)
+            st = main_tr.stat()
+            main_mtime = st.st_mtime
+            main_size = st.st_size
         except Exception:
             pass
     tasks_log_dir = conv_root / ".system_generated" / "tasks"
     if tasks_log_dir.is_dir():
-        tlogs = sorted(tasks_log_dir.glob("*.log"), key=lambda x: x.stat().st_mtime, reverse=True)[:18]
+        tlogs = sorted(tasks_log_dir.glob("*.log"), key=lambda x: x.stat().st_mtime, reverse=True)[: (4 if fast_only else 12)]
         files_to_scan.extend(tlogs)
         for tl in tlogs:
             try:
-                max_mtime = max(max_mtime, tl.stat().st_mtime)
+                max_tlog_mtime = max(max_tlog_mtime, tl.stat().st_mtime)
             except Exception:
                 pass
-    sa_dir = conv_root / ".system_generated" / "subagents"
-    if sa_dir.is_dir():
-        for sf in sorted(sa_dir.glob("*.json"))[:16]:
-            sub_tr = brain / sf.stem / ".system_generated" / "logs" / "transcript.jsonl"
-            if sub_tr.is_file():
-                files_to_scan.append(sub_tr)
+
+    cache_key = (conversation_id, fast_only, main_mtime, main_size, max_tlog_mtime)
+    cached = _TRANSCRIPT_SCAN_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    if not fast_only:
+        sa_dir = conv_root / ".system_generated" / "subagents"
+        if sa_dir.is_dir():
+            for sf in sorted(sa_dir.glob("*.json"))[:10]:
+                sub_tr = brain / sf.stem / ".system_generated" / "logs" / "transcript.jsonl"
+                if sub_tr.is_file():
+                    files_to_scan.append(sub_tr)
 
     raw_tokens: list[str] = []
     seen_tok: set[str] = set()
     has_co_pi = False
     is_plugin_dev = False
+    head_bytes = 65_536 if fast_only else 1_000_000
+    tail_bytes = 320_000 if fast_only else 4_500_000
+    cap_bytes = head_bytes + tail_bytes
 
     for fp in files_to_scan:
         try:
             sz = fp.stat().st_size
             with fp.open("rb") as fh:
-                # 完整扫描最高 16MB 本地会话记录，防止长程会话早期/中期阶段任务漏检
-                if sz > 16_000_000:
-                    chunk = fh.read(4_000_000) + b"\n"
-                    fh.seek(max(0, sz - 12_000_000))
+                if sz > cap_bytes:
+                    chunk = fh.read(head_bytes) + b"\n"
+                    fh.seek(max(0, sz - tail_bytes))
                     chunk += fh.read()
                 else:
                     chunk = fh.read()
@@ -392,18 +420,22 @@ def scan_conversation_transcript_context(conversation_id: str) -> dict[str, Any]
                 if pr not in proj_roots:
                     proj_roots.append(pr)
 
-    co_pi_excerpt = _extract_co_pi_subagent_review(brain, conv_root)
+    co_pi_excerpt = "" if fast_only else _extract_co_pi_subagent_review(brain, conv_root)
     if co_pi_excerpt:
         has_co_pi = True
 
-    return {
+    result = {
         "tasks": tasks_list,
         "proj_roots": proj_roots,
         "has_co_pi": has_co_pi,
         "co_pi_excerpt": co_pi_excerpt,
         "is_plugin_dev": is_plugin_dev,
-        "max_log_mtime": max_mtime,
+        "max_log_mtime": max(main_mtime, max_tlog_mtime),
     }
+    if len(_TRANSCRIPT_SCAN_CACHE) > 64:
+        _TRANSCRIPT_SCAN_CACHE.clear()
+    _TRANSCRIPT_SCAN_CACHE[cache_key] = result
+    return result
 
 
 def _task_mtime(td: Path) -> float:
@@ -423,16 +455,17 @@ def discover_session_tasks(
     conversation_id: str,
     hint_task_dir: str | None = None,
     cid_confirmed: bool = True,
+    fast_only: bool = False,
 ) -> tuple[list[Path], Path | None, bool, str]:
     """
-    严格探测并收敛到当前会话自己的分析任务（不混入共享目录下其他会话的课题）。
+    严格探测并收敛到当前会话所在的单一项目（最多只展示同一项目内的任务，绝不跨项目混排）。
     返回: (tasks_list, active_proj_root, session_has_co_pi, co_pi_excerpt)
     """
     seen: set[Path] = set()
     cands: list[Path] = []
     bound_set: set[Path] = set()
 
-    tr_ctx = scan_conversation_transcript_context(conversation_id)
+    tr_ctx = scan_conversation_transcript_context(conversation_id, fast_only=fast_only)
     tr_tasks: list[Path] = tr_ctx["tasks"]
     tr_roots: list[Path] = tr_ctx["proj_roots"]
     has_co_pi = bool(tr_ctx["has_co_pi"])
@@ -542,88 +575,76 @@ def discover_session_tasks(
         match_cid=conversation_id,
     )
 
-    return scoped_list[:40], active_proj, has_co_pi, co_pi_excerpt
+    # 再次硬断言所有返回任务均严格属于同一 active_proj，绝不跨项目混入
+    same_proj_tasks = [t for t in scoped_list if project_root_of_task(t) == active_proj]
+    return same_proj_tasks[:40], active_proj, has_co_pi, co_pi_excerpt
 
 
-def resolve_session_and_candidates(
-    *,
-    explicit_cid: str | None = None,
-    meta: dict[str, Any] | None = None,
-    selected_task_dir: str | None = None,
-    host_project_id: str | None = None,
-) -> tuple[str, bool, list[dict[str, Any]]]:
-    """
-    解析当前面板对应的会话 ID：
-    1. 若显式传入 conversation_id、_meta.conversationId 或环境变量（cid_confirmed=True），直接锁定；
-    2. 若通过侧栏 '+' 菜单无参打开（cid_confirmed=False），优先选择【正在运行守护命令 / 存在生信任务】的真实生信会话，
-       绝不误绑到 0 任务的无关对话或插件源码开发对话，并返回并行活跃生信会话列表供多窗口一键锁定 viewState。
-    """
-    if explicit_cid and str(explicit_cid).strip():
-        return (str(explicit_cid).strip(), True, [])
-
-    meta_cid, meta_pid = extract_meta_conversation_info(meta)
-    if meta_cid:
-        return (meta_cid, True, [])
-
-    env_cid = detect_current_conversation_id()
-    if env_cid:
-        return (env_cid, True, [])
-
-    eff_pid = str(host_project_id or meta_pid or "").strip()
-
-    if selected_task_dir:
-        cand = Path(selected_task_dir).expanduser()
-        if is_task_dir(cand):
-            w = load_watch_state(cand.resolve())
-            w_cid = str(w.get("conversation_id") or "").strip()
-            if w_cid:
-                return (w_cid, True, [])
+def _collect_fast_candidate_projects(
+    eff_pid: str = "",
+) -> list[tuple[tuple[int, int, int, float], dict[str, Any]]]:
+    """毫秒级扫描近期交互式会话（带 3 秒内存缓存，避免遍历全量历史 brain 目录），每个项目严格仅保留一条代表会话。"""
+    use_global_cache = not (os.environ.get("LRW_BIO_TASK_REGISTRY") or os.environ.get("LRW_BIO_BRAIN_DIR"))
+    now = time.time()
+    if (
+        use_global_cache
+        and now - float(_CANDIDATES_CACHE.get("ts") or 0.0) < 3.0
+        and _CANDIDATES_CACHE.get("pid") == eff_pid
+        and _CANDIDATES_CACHE.get("items")
+    ):
+        return list(_CANDIDATES_CACHE["items"])
 
     brain = get_brain_root()
     if not brain.is_dir():
-        return ("", False, [])
+        return []
 
-    try:
-        conv_dirs = [p for p in brain.iterdir() if p.is_dir()]
-    except Exception:
-        return ("", False, [])
-
-    child_ids: set[str] = set()
-    for cd in conv_dirs:
-        sa = cd / ".system_generated" / "subagents"
-        if sa.is_dir():
-            for f in sa.glob("*.json"):
-                child_ids.add(f.stem)
-
-    root_entries: list[tuple[float, Path]] = []
-    for cd in conv_dirs:
-        if not _is_interactive_root_conversation(cd, child_ids):
-            continue
-        tr = cd / ".system_generated" / "logs" / "transcript.jsonl"
-        try:
-            mt = tr.stat().st_mtime
-        except Exception:
-            continue
-        tdir = cd / ".system_generated" / "tasks"
-        if tdir.is_dir():
-            try:
-                mt = max([mt, *[f.stat().st_mtime for f in tdir.glob("*.log")]])
-            except Exception:
-                pass
-        root_entries.append((mt, cd))
-
-    root_entries.sort(key=lambda x: x[0], reverse=True)
     ls_map = query_ls_conversations()
+    root_entries: list[tuple[float, Path]] = []
+
+    if ls_map:
+        # ConversationService 已原生排除子代理与归档会话，直接按活跃顺序取前 15 个会话，零全盘目录遍历
+        for idx, cid in enumerate(ls_map.keys()):
+            if idx >= 15:
+                break
+            cd = brain / cid
+            tr = cd / ".system_generated" / "logs" / "transcript.jsonl"
+            if tr.is_file():
+                mt = tr.stat().st_mtime
+                root_entries.append((mt, cd))
+    else:
+        # 无 LS 地址时：先仅对 transcript.jsonl 做轻量 stat 取最新 24 个目录，绝不打开几百个历史会话文件
+        stat_dirs: list[tuple[float, Path]] = []
+        try:
+            with os.scandir(brain) as it:
+                for entry in it:
+                    if not entry.is_dir():
+                        continue
+                    tr = Path(entry.path) / ".system_generated" / "logs" / "transcript.jsonl"
+                    try:
+                        stat_dirs.append((tr.stat().st_mtime, Path(entry.path)))
+                    except OSError:
+                        continue
+        except Exception:
+            return []
+        stat_dirs.sort(key=lambda x: x[0], reverse=True)
+        top_dirs = [x[1] for x in stat_dirs[:24]]
+        child_ids: set[str] = set()
+        for cd in top_dirs:
+            sa = cd / ".system_generated" / "subagents"
+            if sa.is_dir():
+                for f in sa.glob("*.json"):
+                    child_ids.add(f.stem)
+        for mt, cd in stat_dirs[:24]:
+            if _is_interactive_root_conversation(cd, child_ids):
+                root_entries.append((mt, cd))
 
     scored_bio: list[tuple[tuple[int, int, int, float], dict[str, Any]]] = []
-    top_any_cid = root_entries[0][1].name if root_entries else ""
-
-    for base_mt, cd in root_entries[:18]:
+    for base_mt, cd in root_entries[:14]:
         cid = cd.name
-        tr_ctx = scan_conversation_transcript_context(cid)
+        tr_ctx = scan_conversation_transcript_context(cid, fast_only=True)
         if tr_ctx["is_plugin_dev"]:
             continue
-        tasks, proj_root, _, _ = discover_session_tasks(conversation_id=cid, cid_confirmed=False)
+        tasks, proj_root, _, _ = discover_session_tasks(conversation_id=cid, cid_confirmed=False, fast_only=True)
         if not tasks:
             continue
         live_daemons = 0
@@ -642,13 +663,16 @@ def resolve_session_and_candidates(
                 waiting_confirm += 1
             latest_task_act = max(latest_task_act, _task_mtime(t))
 
+        eff_proj = proj_root or tasks[0].parent
         ls_info = ls_map.get(cid) or {}
         proj_match = int(bool(eff_pid and ls_info.get("project_id") == eff_pid))
-        title = str(ls_info.get("title") or (proj_root.name if proj_root else tasks[0].name))
+        proj_name = eff_proj.name
+        title = str(ls_info.get("title") or proj_name)
         entry = {
             "conversation_id": cid,
-            "title": title[:56],
-            "project_name": proj_root.name if proj_root else tasks[0].parent.name,
+            "title": title[:48],
+            "project_name": proj_name,
+            "project_root": str(eff_proj.resolve()),
             "task_count": len(tasks),
             "running_count": running_phases,
             "live_daemon_count": live_daemons,
@@ -656,19 +680,64 @@ def resolve_session_and_candidates(
         score = (proj_match, int(live_daemons > 0 or running_phases > 0), waiting_confirm, latest_task_act)
         scored_bio.append((score, entry))
 
-    if scored_bio:
-        scored_bio.sort(key=lambda x: x[0], reverse=True)
-        best_cid = scored_bio[0][1]["conversation_id"]
-        dedup_candidates: list[dict[str, Any]] = []
-        seen_proj_keys: set[str] = set()
-        for _, ent in scored_bio:
-            pk = f"{ent['project_name']}::{ent['task_count']}"
-            if pk in seen_proj_keys:
-                continue
-            seen_proj_keys.add(pk)
-            dedup_candidates.append(ent)
-            if len(dedup_candidates) >= 4:
-                break
-        return (best_cid, False, dedup_candidates)
+    scored_bio.sort(key=lambda x: x[0], reverse=True)
+    # 严格按 project_root 去重：同一个项目绝不重复出现多条胶囊
+    dedup: list[tuple[tuple[int, int, int, float], dict[str, Any]]] = []
+    seen_roots: set[str] = set()
+    for sc, ent in scored_bio:
+        pr_key = ent["project_root"]
+        if pr_key in seen_roots:
+            continue
+        seen_roots.add(pr_key)
+        dedup.append((sc, ent))
+        if len(dedup) >= 4:
+            break
+    if use_global_cache:
+        _CANDIDATES_CACHE["ts"] = now
+        _CANDIDATES_CACHE["pid"] = eff_pid
+        _CANDIDATES_CACHE["items"] = dedup
+    return dedup
 
-    return (top_any_cid, False, [])
+
+def resolve_session_and_candidates(
+    *,
+    explicit_cid: str | None = None,
+    meta: dict[str, Any] | None = None,
+    selected_task_dir: str | None = None,
+    host_project_id: str | None = None,
+    manual_switch_able: bool = False,
+) -> tuple[str, bool, list[dict[str, Any]]]:
+    """
+    毫秒级定位当前会话与所属项目：
+    - 若由会话 Agent 显式传入 conversation_id / _meta / 环境变量，则零跨会话扫描，仅查当前会话（< 20ms）；
+    - 若从侧栏 '+' 菜单无参打开（或用户手动切换项目），仅快速扫描最近 7 个会话尾部并按项目严格去重，
+      同时始终保留同机并行项目列表，使选择后仍可随时点「后退 / 切换项目」重新选择，无需重开面板。
+    """
+    meta_cid, meta_pid = extract_meta_conversation_info(meta)
+    eff_pid = str(host_project_id or meta_pid or "").strip()
+
+    if explicit_cid and str(explicit_cid).strip():
+        cands = [x[1] for x in _collect_fast_candidate_projects(eff_pid)] if manual_switch_able else []
+        return (str(explicit_cid).strip(), True, cands)
+
+    if meta_cid:
+        return (meta_cid, True, [])
+
+    env_cid = detect_current_conversation_id()
+    if env_cid:
+        return (env_cid, True, [])
+
+    if selected_task_dir:
+        cand = Path(selected_task_dir).expanduser()
+        if is_task_dir(cand):
+            w = load_watch_state(cand.resolve())
+            w_cid = str(w.get("conversation_id") or "").strip()
+            if w_cid:
+                return (w_cid, True, [])
+
+    dedup_bio = _collect_fast_candidate_projects(eff_pid)
+    if dedup_bio:
+        best_cid = dedup_bio[0][1]["conversation_id"]
+        return (best_cid, False, [x[1] for x in dedup_bio])
+
+    return ("", False, [])

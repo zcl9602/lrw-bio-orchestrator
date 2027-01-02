@@ -134,40 +134,30 @@ def build_agent_outputs_map(
             "content": "已完成异构红队 Co-PI 预审并合入最终 `01_spec.md` 立项规格书。",
         })
 
-    # 3. 生信工程师 (bio-engineer)
+    # 3. 生信工程师 (bio-engineer) — 仅展示核心代表性命令与自写脚本结构化说明（不含内部 smoke_test 记录）
     wt_f = td / WALKTHROUGH_FILENAME
-    smoke_f = state_dir / "smoke_test.md"
-    smoke_sh = state_dir / "smoke_test" / "run_smoke.sh"
     eng_files = [
         *_existing_links([("01b_code_walkthrough.md", wt_f)]),
         *(code_view.get("all_scripts") or []),
-        *_existing_links([("smoke_test.md", smoke_f), ("run_smoke.sh", smoke_sh)]),
     ]
     eng_sections: list[dict[str, Any]] = []
-    eff_cmds = code_view.get("effective_commands") or []
-    if eff_cmds:
-        eng_sections.append({
-            "title": "核心工具代表性有效命令",
-            "kind": "code",
-            "content": "\n".join(eff_cmds),
-        })
     if code_view.get("walkthrough_md"):
         eng_sections.append({
-            "title": "01b_code_walkthrough.md · 工程师方案与逻辑说明",
+            "title": "工程师提交 · 代码审核员验真方案摘要",
             "kind": "markdown",
             "content": str(code_view["walkthrough_md"]),
         })
+    if code_view.get("core_commands"):
+        eng_sections.append({
+            "title": "核心生信软件命令、参数与目的",
+            "kind": "core_commands",
+            "items": code_view["core_commands"],
+        })
     if code_view.get("custom_scripts"):
         eng_sections.append({
-            "title": "自写脚本目的、参数与实现逻辑",
+            "title": "自写脚本目的、输入输出与方法逻辑",
             "kind": "custom_scripts",
             "items": code_view["custom_scripts"],
-        })
-    if smoke_f.is_file():
-        eng_sections.append({
-            "title": "smoke_test.md · 极小数据实测记录",
-            "kind": "markdown",
-            "content": read_text_utf8(smoke_f, lossy=True).strip()[:5000],
         })
 
     # 4. 代码与需求审核员 (bio-code-reviewer)

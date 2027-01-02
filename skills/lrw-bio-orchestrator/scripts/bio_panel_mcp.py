@@ -34,7 +34,7 @@ from daemon_lib.panel_data import (
     discover_session_tasks,
     is_task_daemon_alive,
 )
-from daemon_lib.panel_session import resolve_session_and_candidates
+from daemon_lib.panel_session import project_root_of_task, resolve_session_and_candidates
 from daemon_lib.panel_extract import run_overview_multi_task_brief
 from daemon_lib.state import (
     calc_scripts_sha256,
@@ -229,6 +229,47 @@ def handle_set_agent_model(
     return snap
 
 
+def handle_read_local_file(
+    file_path_str: str,
+    task_dir_str: str,
+    conversation_id: str = "",
+) -> dict[str, Any]:
+    """毫秒级内联读取当前项目/任务范围内的文本文件（彻底解决点击切换文件时等待外部编辑器冷启动卡顿）。"""
+    fp = Path(file_path_str).expanduser().resolve()
+    if not fp.is_file():
+        raise RuntimeError(f"文件不存在: {fp}")
+    allowed_roots: list[Path] = []
+    if task_dir_str:
+        td = Path(task_dir_str).expanduser().resolve()
+        if td.is_dir():
+            allowed_roots.append(td)
+            allowed_roots.append(project_root_of_task(td))
+    if conversation_id:
+        tasks, proj_root, _ = discover_session_tasks(conversation_id=conversation_id)
+        if proj_root:
+            allowed_roots.append(proj_root.resolve())
+        allowed_roots.extend(t.resolve() for t in tasks)
+    if not any(fp == r or r in fp.parents for r in allowed_roots):
+        raise RuntimeError("安全拦截：仅允许预览当前项目或当前会话任务目录内的文件。")
+
+    max_chars = 64_000
+    txt = read_text_utf8(fp, lossy=True)
+    truncated = len(txt) > max_chars
+    if truncated:
+        txt = txt[:max_chars] + f"\n\n... [文件较大，内联预览已截断至前 {max_chars} 字符；可点右上「在编辑器打开」查看全量] ..."
+    return {
+        "file_preview": {
+            "label": fp.name,
+            "path": str(fp),
+            "uri": fp.as_uri(),
+            "ext": fp.suffix.lower().lstrip("."),
+            "size_kb": round(fp.stat().st_size / 1024.0, 1),
+            "truncated": truncated,
+            "content": txt,
+        }
+    }
+
+
 def handle_open_html_report(
     html_path_str: str,
     task_dir_str: str,
@@ -314,6 +355,7 @@ def get_mcp_tools_manifest() -> list[dict[str, Any]]:
                 "properties": {
                     "conversation_id": {"type": "string"},
                     "host_project_id": {"type": "string"},
+                    "manual_switch": {"type": "boolean"},
                     "task_dir": {"type": "string"},
                 },
             },
@@ -398,6 +440,21 @@ def get_mcp_tools_manifest() -> list[dict[str, Any]]:
             },
             "_meta": APP_ONLY_META,
         },
+        {
+            "name": "panel_read_file",
+            "title": "Fast Inline File Preview",
+            "description": "App-only: read a text/code/markdown file in the active project for instant inline preview without editor tab lag.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conversation_id": {"type": "string"},
+                    "task_dir": {"type": "string"},
+                    "path": {"type": "string"},
+                },
+                "required": ["path"],
+            },
+            "_meta": APP_ONLY_META,
+        },
     ]
 
 
@@ -409,6 +466,14 @@ class BioPanelMcpServer:
         self.html_path = (html_path or Path(os.environ.get("LRW_BIO_PANEL_HTML", str(DEFAULT_HTML_PATH)))).resolve()
         self._write_lock = threading.Lock()
         self._workers: list[threading.Thread] = []
+        if not (os.environ.get("LRW_BIO_TASK_REGISTRY") or os.environ.get("LRW_BIO_BRAIN_DIR")):
+            threading.Thread(target=self._prewarm_caches, daemon=True).start()
+
+    def _prewarm_caches(self) -> None:
+        try:
+            build_panel_snapshot(self.data_dir)
+        except Exception:
+            pass
 
     def _send(self, msg: dict[str, Any]) -> None:
         line = json.dumps(msg, ensure_ascii=False)
@@ -436,13 +501,22 @@ class BioPanelMcpServer:
         try:
             explicit_cid = str(args.get("conversation_id") or "").strip() or None
             host_pid = str(args.get("host_project_id") or "").strip() or None
+            manual_sw = bool(args.get("manual_switch", False))
             cid, cid_confirmed, _ = resolve_session_and_candidates(
                 explicit_cid=explicit_cid,
                 meta=meta,
                 selected_task_dir=str(args.get("task_dir") or "") or None,
                 host_project_id=host_pid,
+                manual_switch_able=manual_sw,
             )
             pass_cid = cid if cid_confirmed else None
+            if name == "panel_read_file":
+                fprev = handle_read_local_file(
+                    str(args["path"]),
+                    str(args.get("task_dir") or ""),
+                    conversation_id=cid,
+                )
+                return {"content": [{"type": "text", "text": "已读取文件预览"}], "structuredContent": fprev}
             if name in ("open_bio_panel", "panel_list_tasks"):
                 snap = build_panel_snapshot(
                     self.data_dir,
@@ -450,6 +524,7 @@ class BioPanelMcpServer:
                     conversation_id=pass_cid,
                     meta=meta,
                     host_project_id=host_pid,
+                    manual_switch_able=manual_sw,
                 )
                 sel = snap.get("selected")
                 txt = (
@@ -465,6 +540,7 @@ class BioPanelMcpServer:
                     conversation_id=pass_cid,
                     meta=meta,
                     host_project_id=host_pid,
+                    manual_switch_able=manual_sw,
                 )
                 return {"content": [{"type": "text", "text": "已刷新任务详情"}], "structuredContent": snap}
             if name == "panel_run_brief":

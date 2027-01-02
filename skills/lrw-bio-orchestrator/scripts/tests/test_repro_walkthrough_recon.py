@@ -663,7 +663,8 @@ class TestBioPanelMcpApp(unittest.TestCase):
                 self.assertNotIn("/usr/bin/bash ./scripts/run.sh", eff_cmds_joined)
                 cs0 = det_a1["code_view"]["custom_scripts"][0]
                 self.assertIn("过滤低质量组装片段", cs0["purpose"])
-                self.assertTrue(any("compute_contig_qc()" in lp for lp in cs0["logic_points"]))
+                self.assertIn("流式统计 contig 长度与 QV 分布", cs0["method"])
+                self.assertIn("qc_summary.tsv", cs0["outputs"])
                 self.assertEqual(det_a1["result_view"]["present_html_files"][0]["label"], "stage01_report.html")
 
                 # Cross-session security: conv-beta cannot open conv-alpha's HTML report

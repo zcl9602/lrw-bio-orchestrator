@@ -92,10 +92,9 @@ def build_engineer_walkthrough_prompt_hint(task_dir: Path, watch: dict[str, Any]
         )
     return (
         f"【首次代码查看摘要生成要求（交代码审核员逐项验真后用于运行期面板展示）】\n"
-        f"- 本轮写完代码并通过 smoke_test 后，请同步生成 `{wt_path}`（严禁只写 `bash ./scripts/run.sh` 套壳或贴冗长路径初始化胶水）：\n"
-        "  （1）**核心工具代表性有效命令**：精简掉冗长绝对路径前缀，写出真实执行的生信软件代表性命令与关键算法参数（如 `hifiasm -o <sample>.asm -t 64 --primary --hom-cov 38 ...`）；\n"
-        "  （2）**自写脚本解析**：对每个自写脚本写清 ① 主要目的、② 输入/输出与关键参数阈值、③ 功能实现原理与核心处理逻辑（算法思路、过滤/统计/边缘 NA 处理与并发机制）；\n"
-        "  （3）`smoke_test` 核验一句话摘要（注：代码审核员会逐字核验该文档是否有遗漏或虚假，失真将直接 REJECTED）。\n"
+        f"- 本轮写完代码并通过 smoke_test 后，请同步生成 `{wt_path}`（严禁写 `bash ./scripts/run.sh` 套壳，严禁把自写 `python xxx.py` 充当主软件命令，也不要贴 smoke_test 细节）：\n"
+        "  （1）**核心生信软件命令**：针对真实执行的主生信软件（如 `verkko`、`hifiasm`、`meryl`、`codeml`、`iqtree` 等），写清 **目的**、**输入数据**、**输出结果**、**关键参数含义**，并给出精简掉冗长路径前缀的代表性命令；\n"
+        "  （2）**自写脚本逐一说明**：对 `scripts/` 下每个自写 `.py`/`.R`/`.pl` 脚本，必须按四要素写清 **① 目的**、**② 输入**、**③ 输出（含统计指标）**、**④ 过滤/统计原则与实现方法**（严禁只罗列函数名或泛泛套话；代码审核员会逐字核验是否有遗漏或虚假，失真直接 REJECTED）。\n"
         f"- `{wt_path}` 末尾必须原样附固定声明：`{WALKTHROUGH_WAIT_NOTICE}`"
     )
 

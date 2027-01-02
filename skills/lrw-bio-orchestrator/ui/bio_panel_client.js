@@ -13,7 +13,7 @@ const PASSTHROUGH_SCHEMA = {
 };
 
 const app = new App(
-  { name: "LRW Bio Session Panel", version: "1.4.0" },
+  { name: "LRW Bio Session Panel", version: "1.5.0" },
   {},
   { autoResize: true }
 );
@@ -23,12 +23,18 @@ let state = {
   viewScope: "task", // "task" | "overview"
   conversationId: "",
   cidConfirmed: false,
+  agentLockedCid: false, // true only when explicitly bound by conversation's own agent toolinput/hostContext
+  showProjectPicker: false,
   hostProjectId: "",
   candidateSessions: [],
   overview: null,
   serverActivity: null,
   tasks: [],
   selected: null,
+  taskDetailCache: {},
+  filePreview: null, // { label, path, uri, ext, size_kb, content }
+  filePreviewCache: {},
+  busyFilePath: "",
   expandedTaskDir: "",
   showFullProjectMap: false,
   pipeline: null,
@@ -70,7 +76,6 @@ function getRemainingConfirmSec() {
   return Math.max(0, state.remainingSec - elapsed);
 }
 
-/* 四态映射：正在运行 / 未启动 / 已完成 / 错误 */
 function bucketMeta(bucket) {
   const b = String(bucket || "not_started");
   if (b === "running") return { label: "正在运行", tone: "run", icon: "server" };
@@ -105,7 +110,6 @@ function uiIcon(kind, size = 14) {
   return `<svg ${base}><circle cx="12" cy="12" r="5" stroke="currentColor" stroke-width="2"/></svg>`;
 }
 
-/* 架构图节点双色调矢量图标徽章（38x38 圆角方块） */
 function renderArchBadgeSvg(key, x, y, isRunning = false) {
   const palette = {
     architect: { bg: "#EEF2FF", fg: "#4F46E5", acc: "#818CF8" },
@@ -148,11 +152,47 @@ function renderArchBadgeSvg(key, x, y, isRunning = false) {
   return `<g transform="translate(${x}, ${y})"><rect x="0" y="0" width="38" height="38" rx="10" fill="${palette.bg}" />${glyph}</g>`;
 }
 
-function formatInlineMd(line) {
-  let out = esc(line);
+/* ==================== GFM 完整 Markdown 渲染（支持表格、分级列表、链接、行内代码、标题 H1-H5、Diff） ==================== */
+function formatInlineMd(rawLine) {
+  const codeSpans = [];
+  let s = String(rawLine ?? "").replace(/`([^`]+)`/g, (_m, c) => {
+    const idx = codeSpans.length;
+    codeSpans.push(`<code class="ic">${esc(c)}</code>`);
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  const linkSpans = [];
+  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, lbl, href) => {
+    const idx = linkSpans.length;
+    const cleanHref = href.trim();
+    if (cleanHref.startsWith("file:///")) {
+      linkSpans.push(`<button type="button" class="md-link" data-ext-uri="${esc(cleanHref)}">${esc(lbl)}</button>`);
+    } else {
+      linkSpans.push(`<span class="txt-ok"><strong>${esc(lbl)}</strong></span>`);
+    }
+    return `\u0000LINK${idx}\u0000`;
+  });
+
+  let out = esc(s);
   out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  out = out.replace(/`([^`]+)`/g, '<code class="ic">$1</code>');
+  out = out.replace(/(^|[\s(])\*([^*]+)\*(?=[\s).,;:!?]|$)/g, "$1<em>$2</em>");
+  out = out.replace(/\u0000LINK(\d+)\u0000/g, (_m, i) => linkSpans[Number(i)] || "");
+  out = out.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codeSpans[Number(i)] || "");
   return out;
+}
+
+function splitPipeRow(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  return s.split("|").map((c) => c.trim());
+}
+
+function isTableSeparatorRow(line) {
+  const t = line.trim();
+  if (!t.includes("|") || !t.includes("-")) return false;
+  const cells = splitPipeRow(t);
+  return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
 }
 
 function renderMarkdownLite(mdText) {
@@ -182,12 +222,14 @@ function renderMarkdownLite(mdText) {
     codeBuf = [];
   };
 
-  for (const raw of lines) {
-    if (raw.trim().startsWith("```")) {
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const t = raw.trim();
+    if (t.startsWith("```")) {
       if (inCode) flushCode();
       else {
         inCode = true;
-        codeLang = raw.trim().slice(3).trim().toLowerCase();
+        codeLang = t.slice(3).trim().toLowerCase();
         codeBuf = [];
       }
       continue;
@@ -196,18 +238,58 @@ function renderMarkdownLite(mdText) {
       codeBuf.push(raw);
       continue;
     }
-    const t = raw.trim();
-    if (!t) html.push('<div class="sp4"></div>');
-    else if (t === "---") html.push('<hr class="sep" />');
-    else if (t.startsWith("### ")) html.push(`<h4>${formatInlineMd(t.slice(4))}</h4>`);
-    else if (t.startsWith("## ")) html.push(`<h3>${formatInlineMd(t.slice(3))}</h3>`);
-    else if (t.startsWith("# ")) html.push(`<h2>${formatInlineMd(t.slice(2))}</h2>`);
-    else if (t.startsWith("> ")) html.push(`<blockquote class="bq">${formatInlineMd(t.slice(2))}</blockquote>`);
-    else if (t.startsWith("- ") || t.startsWith("* ")) {
-      html.push(`<div class="li"><span class="dot">•</span><span>${formatInlineMd(t.slice(2))}</span></div>`);
-    } else {
-      html.push(`<p>${formatInlineMd(raw)}</p>`);
+
+    // GFM 表格解析
+    if (t.includes("|") && i + 1 < lines.length && isTableSeparatorRow(lines[i + 1])) {
+      const headers = splitPipeRow(t);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim().includes("|") && !lines[i].trim().startsWith("```")) {
+        bodyRows.push(splitPipeRow(lines[i]));
+        i++;
+      }
+      i--;
+      const ths = headers.map((h) => `<th>${formatInlineMd(h)}</th>`).join("");
+      const trs = bodyRows
+        .map((r) => `<tr>${headers.map((_h, ci) => `<td>${formatInlineMd(r[ci] ?? "")}</td>`).join("")}</tr>`)
+        .join("");
+      html.push(`<div class="md-tbl-wrap"><table class="md-tbl"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
+      continue;
     }
+
+    if (!t) {
+      html.push('<div class="sp4"></div>');
+      continue;
+    }
+    if (/^(?:---|\*\*\*|___)$/.test(t)) {
+      html.push('<hr class="sep" />');
+      continue;
+    }
+    const mHead = t.match(/^(#{1,5})\s+(.+)$/);
+    if (mHead) {
+      const lvl = Math.min(5, mHead[1].length);
+      html.push(`<h${lvl}>${formatInlineMd(mHead[2])}</h${lvl}>`);
+      continue;
+    }
+    if (t.startsWith(">")) {
+      html.push(`<blockquote class="bq">${formatInlineMd(t.replace(/^>\s?/, ""))}</blockquote>`);
+      continue;
+    }
+
+    const indentSpaces = (raw.match(/^(\s*)/)?.[1]?.length || 0);
+    const padPx = Math.min(36, Math.floor(indentSpaces / 2) * 12);
+
+    const mUl = t.match(/^[-*•]\s+(.+)$/);
+    if (mUl) {
+      html.push(`<div class="li" style="padding-left:${padPx}px;"><span class="dot">•</span><span>${formatInlineMd(mUl[1])}</span></div>`);
+      continue;
+    }
+    const mOl = t.match(/^(\d+[.)])\s+(.+)$/);
+    if (mOl) {
+      html.push(`<div class="li" style="padding-left:${padPx}px;"><span class="ol-num">${esc(mOl[1])}</span><span>${formatInlineMd(mOl[2])}</span></div>`);
+      continue;
+    }
+    html.push(`<p>${formatInlineMd(t)}</p>`);
   }
   flushCode();
   return html.join("\n");
@@ -242,11 +324,11 @@ function computeSnapshotDigest(snap) {
   });
 }
 
-async function persistSessionBinding(cid) {
+async function persistSessionBinding(cid, agentLocked = false) {
   if (!cid) return;
   try {
     if (typeof app.setViewState === "function") {
-      await app.setViewState({ conversation_id: cid, cid_confirmed: true });
+      await app.setViewState({ conversation_id: cid, cid_confirmed: true, agent_locked: agentLocked });
     }
   } catch (_e) {}
 }
@@ -257,13 +339,15 @@ function extractHostContextHints(ctx) {
     if (ctx.viewState.conversation_id && ctx.viewState.cid_confirmed) {
       state.conversationId = String(ctx.viewState.conversation_id);
       state.cidConfirmed = true;
+      state.agentLockedCid = Boolean(ctx.viewState.agent_locked);
     }
   }
   for (const k of ["conversationId", "rootConversationId", "com.google.antigravity/conversationId"]) {
     if (ctx[k] && typeof ctx[k] === "string") {
       state.conversationId = ctx[k].trim();
       state.cidConfirmed = true;
-      persistSessionBinding(state.conversationId);
+      state.agentLockedCid = true;
+      persistSessionBinding(state.conversationId, true);
       break;
     }
   }
@@ -295,17 +379,21 @@ function applySnapshot(snap, preserveScroll = false, fromBackgroundPoll = false)
   if (snap.cid_confirmed && snap.conversation_id) {
     state.conversationId = String(snap.conversation_id);
     state.cidConfirmed = true;
-    persistSessionBinding(state.conversationId);
+    persistSessionBinding(state.conversationId, state.agentLockedCid);
   } else if (!state.cidConfirmed) {
-    // 无参自动监听态：不写死 viewState，以便持续动态感知新启动命令，或允许并行多窗口一键锁定会话
     state.conversationId = String(snap.conversation_id || "");
   }
 
-  state.candidateSessions = Array.isArray(snap.candidate_sessions) ? snap.candidate_sessions : [];
+  if (Array.isArray(snap.candidate_sessions) && snap.candidate_sessions.length > 0) {
+    state.candidateSessions = snap.candidate_sessions;
+  }
   state.overview = snap.overview || null;
   state.serverActivity = snap.server_activity || null;
   if (Array.isArray(snap.tasks)) state.tasks = snap.tasks;
   state.selected = snap.selected || null;
+  if (state.selected?.task_dir) {
+    state.taskDetailCache[state.selected.task_dir] = state.selected;
+  }
   state.pipeline = snap.pipeline || null;
   state.agentSystem = snap.agent_system || null;
 
@@ -331,6 +419,7 @@ async function callAppTool(name, args, preserveScroll = false) {
   const payload = { ...(args || {}) };
   if (state.cidConfirmed && state.conversationId && !payload.conversation_id) {
     payload.conversation_id = state.conversationId;
+    if (!state.agentLockedCid) payload.manual_switch = true;
   } else if (
     !state.cidConfirmed &&
     state.conversationId &&
@@ -347,7 +436,7 @@ async function callAppTool(name, args, preserveScroll = false) {
     const msg = res?.structuredContent?.error || res?.content?.[0]?.text || "操作失败";
     throw new Error(msg);
   }
-  if (res?.structuredContent) {
+  if (res?.structuredContent && !res.structuredContent.file_preview) {
     applySnapshot(res.structuredContent, preserveScroll, false);
   }
   return res;
@@ -357,10 +446,13 @@ async function bindToCandidateSession(cid) {
   if (!cid) return;
   state.conversationId = cid;
   state.cidConfirmed = true;
+  state.agentLockedCid = false;
+  state.showProjectPicker = false;
+  state.filePreview = null;
   state.notice = "";
-  await persistSessionBinding(cid);
+  await persistSessionBinding(cid, false);
   try {
-    await callAppTool("panel_list_tasks", { conversation_id: cid }, false);
+    await callAppTool("panel_list_tasks", { conversation_id: cid, manual_switch: true }, false);
   } catch (e) {
     state.error = e.message;
     render(false);
@@ -369,29 +461,69 @@ async function bindToCandidateSession(cid) {
 
 async function openOverviewTab(targetTab) {
   state.notice = "";
+  state.filePreview = null;
   state.viewScope = "overview";
   state.tab = targetTab;
   render(false);
 }
 
-async function selectTaskAndOpenTab(taskDir, targetTab) {
+async function switchTaskInstant(taskDir, targetTab, preserveScroll = false) {
   state.notice = "";
+  state.filePreview = null;
   state.viewScope = "task";
   state.expandedTaskDir = taskDir;
   if (targetTab) state.tab = targetTab;
-  if (state.selected?.task_dir === taskDir) {
-    render(false);
-    return;
+
+  // 若本地已缓存该子任务详情，0ms 立即切换画面，后台静默同步最新状态
+  if (state.taskDetailCache[taskDir]) {
+    state.selected = state.taskDetailCache[taskDir];
+    render(preserveScroll);
   }
   try {
-    await callAppTool("panel_get_task", { task_dir: taskDir }, false);
+    await callAppTool("panel_get_task", { task_dir: taskDir }, preserveScroll);
   } catch (e) {
     state.error = e.message;
-    render(false);
+    render(preserveScroll);
   }
 }
 
-async function openFileInPane(uri, pathStr) {
+/* 毫秒级内联文件预览（切换文件不再触发外部编辑器冷启动卡顿；仍支持点右上按钮在外部编辑器打开） */
+async function previewFileInline(pathStr, uriStr) {
+  if (!pathStr) return;
+  if (state.filePreview && state.filePreview.path === pathStr) {
+    state.filePreview = null;
+    render(true);
+    return;
+  }
+  if (state.filePreviewCache[pathStr]) {
+    state.filePreview = state.filePreviewCache[pathStr];
+    render(true);
+    return;
+  }
+  state.busyFilePath = pathStr;
+  render(true);
+  try {
+    const res = await callAppTool(
+      "panel_read_file",
+      { path: pathStr, task_dir: state.selected?.task_dir || "" },
+      true
+    );
+    const fp = res?.structuredContent?.file_preview;
+    if (fp) {
+      state.filePreviewCache[pathStr] = fp;
+      state.filePreview = fp;
+    } else if (uriStr) {
+      await openFileInExternalEditor(uriStr, pathStr);
+    }
+  } catch (_e) {
+    if (uriStr) await openFileInExternalEditor(uriStr, pathStr);
+  } finally {
+    state.busyFilePath = "";
+    render(true);
+  }
+}
+
+async function openFileInExternalEditor(uri, pathStr) {
   try {
     const res = await app.request(
       {
@@ -410,6 +542,32 @@ async function openFileInPane(uri, pathStr) {
   }
 }
 
+function renderInlineFilePreviewCard() {
+  const fp = state.filePreview;
+  if (!fp) return "";
+  const isMd = fp.ext === "md";
+  return `
+    <section class="card inline-preview-card">
+      <div class="ins-head">
+        <div class="ins-title-row">
+          ${uiIcon("code", 15)}
+          <span class="ins-cn">${esc(fp.label)}</span>
+          <span class="muted-xs">${fp.size_kb} KB</span>
+        </div>
+        <div class="row-gap">
+          <button type="button" class="btn-xs" data-ext-uri="${esc(fp.uri)}" data-path="${esc(fp.path)}">↗ 编辑器打开</button>
+          <button type="button" class="btn-xs" id="btn-close-preview">✕ 关闭预览</button>
+        </div>
+      </div>
+      ${
+        isMd
+          ? `<div class="md-box md-box-tall" data-scroll-key="fprev-${esc(fp.path)}">${renderMarkdownLite(fp.content)}</div>`
+          : `<pre class="cb log-cb" style="max-height:440px;" data-scroll-key="fprev-${esc(fp.path)}">${esc(fp.content)}</pre>`
+      }
+    </section>
+  `;
+}
+
 function getAgentMap() {
   const map = {};
   for (const a of state.agentSystem?.roster || []) {
@@ -418,12 +576,26 @@ function getAgentMap() {
   return map;
 }
 
-/* ==================== Tab 1: 架构（零连线文字 + 修正箭头方向 + 工程师直连服务器 + 每角色双按钮：模型/产出） ==================== */
+/* 判断当前哪个主体（Agent 卡片或计算服务器卡片）正处于运行态 —— 仅高亮主体卡片，绝不让连线闪烁滚动 */
+function isSubjectActiveRunning(key) {
+  const srv = state.serverActivity || { is_running: false };
+  const amap = getAgentMap();
+  const ph = String(state.selected?.phase || "").toUpperCase();
+  if (key === "server") return Boolean(srv.is_running);
+  if (key === "briefer") return Boolean(state.busyBrief || amap.briefer?.status === "working");
+  if (amap[key]?.status === "working") return true;
+  if (key === "architect" && (ph === "PLANNING" || ph === "DEBATING")) return true;
+  if (key === "engineer" && (ph === "CODE_WRITING" || ph === "WAITING_CODE_CONFIRM")) return true;
+  if (key === "code_reviewer" && ph === "CODE_REVIEWING") return true;
+  if (key === "result_auditor" && ph === "AUDITING") return true;
+  return false;
+}
+
+/* ==================== Tab 1: 架构（静稳连线 + 主体动态呼吸高亮 + 双按钮模型/产出） ==================== */
 function renderArchitectureCanvas() {
   const amap = getAgentMap();
   const aoMap = state.selected?.agent_outputs || {};
-  const srv = state.serverActivity || { is_running: false };
-  const isSrvRunning = Boolean(srv.is_running);
+  const isSrvRunning = isSubjectActiveRunning("server");
 
   const accentColor = {
     architect: "#4F46E5",
@@ -435,7 +607,6 @@ function renderArchitectureCanvas() {
     visual_designer: "#DB2777",
   };
 
-  // 对称 2x4 网格 (viewBox 0 0 640 496)：左列 x=18..262 (w=244)，右列 x=378..622 (w=244)，中间 116px 纯净正交连线通道
   const agentLayout = [
     { key: "architect", x: 18, y: 14, w: 244, h: 88 },
     { key: "co_pi", x: 378, y: 14, w: 244, h: 88 },
@@ -447,33 +618,24 @@ function renderArchitectureCanvas() {
   ];
   const srvBox = { x: 18, y: 266, w: 244, h: 88 };
 
-  const edgeCls = (active, dashed = false) =>
-    `edge ${dashed ? "edge-dash" : ""} ${active ? "edge-active" : ""}`.trim();
-
-  // 纯净正交箭头（无任何短文字标签）：
-  // 1. 架构师 <-> 红队 Co-PI
-  // 2. 架构师 <-> 生信工程师
-  // 3. 生信工程师 <-> 代码审核员
-  // 4. 代码审核通过后由【生信工程师】直接垂直提交至【计算服务器】(M 140 228 L 140 266)
-  // 5. 【轻量结果总结员】主动指向【计算服务器】探查 (M 378 310 L 262 310，箭头向左指入服务器)
-  // 6. 计算服务器 -> 结果审核与归档员 -> CNS 顶刊美工
+  // 所有流程线保持安静、静态、无闪烁滚动动画（动态高亮严格只落在运行中的 Agent 或服务器卡片主体上）
   const edgesSvg = `
-    <path d="M 262 50 L 378 50" class="${edgeCls(amap.architect?.status === "working")}" marker-end="url(#arr)" />
-    <path d="M 378 66 L 262 66" class="${edgeCls(amap.co_pi?.status === "working", true)}" marker-end="url(#arr-soft)" />
+    <path d="M 262 50 L 378 50" class="edge" marker-end="url(#arr)" />
+    <path d="M 378 66 L 262 66" class="edge edge-dash" marker-end="url(#arr-soft)" />
 
-    <path d="M 130 102 L 130 140" class="${edgeCls(amap.engineer?.status === "working")}" marker-end="url(#arr)" />
+    <path d="M 130 102 L 130 140" class="edge" marker-end="url(#arr)" />
     <path d="M 150 140 L 150 102" class="edge edge-dash" marker-end="url(#arr-soft)" />
 
-    <path d="M 262 176 L 378 176" class="${edgeCls(amap.code_reviewer?.status === "working")}" marker-end="url(#arr)" />
+    <path d="M 262 176 L 378 176" class="edge" marker-end="url(#arr)" />
     <path d="M 378 192 L 262 192" class="edge edge-dash" marker-end="url(#arr-soft)" />
 
-    <path d="M 140 228 L 140 266" class="${edgeCls(isSrvRunning)}" marker-end="url(#arr)" />
+    <path d="M 140 228 L 140 266" class="edge" marker-end="url(#arr)" />
 
-    <path d="M 378 310 L 262 310" class="${edgeCls(state.busyBrief, true)}" marker-end="url(#arr-soft)" />
+    <path d="M 378 310 L 262 310" class="edge edge-dash" marker-end="url(#arr-soft)" />
 
-    <path d="M 140 354 L 140 392" class="${edgeCls(amap.result_auditor?.status === "working")}" marker-end="url(#arr)" />
+    <path d="M 140 354 L 140 392" class="edge" marker-end="url(#arr)" />
 
-    <path d="M 262 436 L 378 436" class="${edgeCls(amap.visual_designer?.status === "working")}" marker-end="url(#arr)" />
+    <path d="M 262 436 L 378 436" class="edge" marker-end="url(#arr)" />
   `;
 
   const agentCardsSvg = agentLayout
@@ -486,30 +648,29 @@ function renderArchitectureCanvas() {
         status: "idle",
         override_scope: "default",
       };
-      const ao = aoMap[n.key] || { has_output: false, pill_label: "产出" };
+      const ao = aoMap[n.key] || { has_output: false };
       const isSel = state.inspectedAgentKey === n.key;
       const isModelSel = isSel && state.agentPaneMode === "model";
       const isOutSel = isSel && state.agentPaneMode === "output";
       const isCustom = a.override_scope !== "default";
-      const isWork = a.status === "working";
+      const isSubjRun = isSubjectActiveRunning(n.key);
       const acc = accentColor[n.key] || "#4F46E5";
       const modelTxt = `${a.badge}${isCustom ? " ★" : ""}`;
       const outTxt = ao.has_output ? "产出 ✓" : "产出";
 
       return `
-        <g class="arch-node ${isSel ? "arch-sel" : ""} ${isWork ? "arch-work" : ""}" data-agent-node="${esc(n.key)}">
-          <rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="12" class="arch-card" filter="url(#card-elev)" />
-          <rect x="${n.x + 1}" y="${n.y + 12}" width="4" height="${n.h - 24}" rx="2" fill="${acc}" />
+        <g class="arch-node ${isSel ? "arch-sel" : ""}" data-agent-node="${esc(n.key)}">
+          <rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="12" class="arch-card ${isSubjRun ? "arch-card-run" : ""}" filter="${isSubjRun ? "url(#srv-glow)" : "url(#card-elev)"}" />
+          <rect x="${n.x + 1}" y="${n.y + 12}" width="4" height="${n.h - 24}" rx="2" fill="${isSubjRun ? "#10B981" : acc}" />
+          ${isSubjRun ? `<circle cx="${n.x + n.w - 14}" cy="${n.y + 15}" r="4" class="subj-live-dot" />` : ""}
           ${renderArchBadgeSvg(n.key, n.x + 14, n.y + 24, false)}
           <text x="${n.x + 63}" y="${n.y + 34}" class="arch-title">${esc(a.cn_name)}</text>
 
-          <!-- 按钮 1：模型控制 -->
           <g class="arch-btn-grp" data-agent-btn="${esc(n.key)}" data-agent-pane="model" tabindex="0" role="button" aria-label="${esc(a.cn_name)} 模型控制">
             <rect x="${n.x + 62}" y="${n.y + 47}" width="108" height="25" rx="6.5" class="arch-pill ${isCustom ? "arch-pill-custom" : ""} ${isModelSel ? "arch-pill-active" : ""}" />
             <text x="${n.x + 116}" y="${n.y + 63.5}" text-anchor="middle" class="arch-badge ${isModelSel ? "arch-badge-active" : ""}">${esc(modelTxt)}</text>
           </g>
 
-          <!-- 按钮 2：该角色输出文件/内容 -->
           <g class="arch-btn-grp" data-agent-btn="${esc(n.key)}" data-agent-pane="output" tabindex="0" role="button" aria-label="${esc(a.cn_name)} 查看产出">
             <rect x="${n.x + 175}" y="${n.y + 47}" width="55" height="25" rx="6.5" class="arch-pill ${ao.has_output ? "arch-pill-ready" : ""} ${isOutSel ? "arch-pill-active" : ""}" />
             <text x="${n.x + 202.5}" y="${n.y + 63.5}" text-anchor="middle" class="arch-badge-out ${ao.has_output ? "arch-badge-out-ready" : ""} ${isOutSel ? "arch-badge-active" : ""}">${esc(outTxt)}</text>
@@ -523,6 +684,7 @@ function renderArchitectureCanvas() {
     <g class="arch-node arch-srv ${isSrvRunning ? "arch-srv-on" : ""}" id="svg-server-node" tabindex="0" role="button" aria-label="计算服务器（点击查看运行状态）">
       <rect x="${srvBox.x}" y="${srvBox.y}" width="${srvBox.w}" height="${srvBox.h}" rx="12" class="arch-card ${isSrvRunning ? "arch-card-run" : ""}" filter="${isSrvRunning ? "url(#srv-glow)" : "url(#card-elev)"}" />
       <rect x="${srvBox.x + 1}" y="${srvBox.y + 12}" width="4" height="${srvBox.h - 24}" rx="2" fill="${isSrvRunning ? "#10B981" : "#64748B"}" />
+      ${isSrvRunning ? `<circle cx="${srvBox.x + srvBox.w - 14}" cy="${srvBox.y + 15}" r="4" class="subj-live-dot" />` : ""}
       ${renderArchBadgeSvg("server", srvBox.x + 14, srvBox.y + 24, isSrvRunning)}
       <text x="${srvBox.x + 63}" y="${srvBox.y + 34}" class="arch-title">计算服务器</text>
       <rect x="${srvBox.x + 62}" y="${srvBox.y + 47}" width="${srvBox.w - 76}" height="25" rx="6.5" class="arch-pill ${isSrvRunning ? "arch-pill-run" : ""}" />
@@ -533,7 +695,7 @@ function renderArchitectureCanvas() {
   return `
     <div class="topo-wrap">
       <div class="topo-bar">
-        <span class="muted-xs">每个角色均可点选「模型」调整底座与思考强度，或点选「产出」查看其生成的规格书、命令与审核意见</span>
+        <span class="muted-xs">点选角色「模型」调整底座与思考强度，或点选「产出」查看其生成的规格书、命令与审核意见</span>
         ${
           (state.agentSystem?.roster || []).some((a) => a.override_scope !== "default")
             ? `<button type="button" id="btn-reset-all-agents" class="btn-xs">恢复推荐默认</button>`
@@ -546,9 +708,9 @@ function renderArchitectureCanvas() {
             <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0f172a" flood-opacity="0.07" />
           </filter>
           <filter id="srv-glow" x="-12%" y="-12%" width="124%" height="128%">
-            <feDropShadow dx="0" dy="0" stdDeviation="5" flood-color="#10b981" flood-opacity="0.32" />
+            <feDropShadow dx="0" dy="0" stdDeviation="5.5" flood-color="#10b981" flood-opacity="0.34" />
           </filter>
-          <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.8" markerHeight="5.8" orient="auto-start-reverse">
             <path d="M 1 2 L 9 5 L 1 8 z" class="arr-fill" />
           </marker>
           <marker id="arr-soft" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
@@ -563,32 +725,56 @@ function renderArchitectureCanvas() {
   `;
 }
 
+function renderCoreCommandsHtml(coreCommands) {
+  return (coreCommands || [])
+    .map(
+      (cc) => `
+      <div class="core-cmd-card">
+        <div class="cscript-head">
+          <div class="ins-title-row">
+            <span class="tool-tag">${esc(cc.tool)}</span>
+            <strong>${formatInlineMd(cc.purpose)}</strong>
+          </div>
+        </div>
+        <div class="cscript-row"><strong>输入：</strong>${formatInlineMd(cc.inputs)}</div>
+        <div class="cscript-row"><strong>输出：</strong>${formatInlineMd(cc.outputs)}</div>
+        ${
+          (cc.key_params || []).length
+            ? `<div class="cscript-row"><strong>关键参数：</strong>${cc.key_params
+                .map((p) => `<code class="ic">${esc(p)}</code>`)
+                .join(" ")}</div>`
+            : ""
+        }
+        <pre class="cb">${esc(cc.command)}</pre>
+      </div>`
+    )
+    .join("");
+}
+
 function renderCustomScriptBlocksHtml(customScripts) {
   return (customScripts || [])
     .map(
       (cs) => `
       <div class="cscript-card">
         <div class="cscript-head">
-          <button type="button" class="file-pill" data-uri="${esc(cs.uri)}" data-path="${esc(cs.path)}">${uiIcon("code", 12)} ${esc(cs.label)}</button>
-          <span class="muted-xs">${cs.lines} 行${cs.sha ? ` · <code>${esc(cs.sha)}</code>` : ""}</span>
+          <button type="button" class="file-pill ${state.filePreview?.path === cs.path ? "file-pill-on" : ""}" data-preview-path="${esc(cs.path)}" data-uri="${esc(cs.uri)}">
+            ${uiIcon("code", 12)} ${esc(cs.label)}
+          </button>
+          <span class="muted-xs">${cs.lines} 行</span>
         </div>
-        <div class="cscript-row"><strong>主要目的：</strong>${formatInlineMd(cs.purpose)}</div>
-        ${
-          (cs.io_hints || []).length || (cs.params || []).length
-            ? `<div class="cscript-row"><strong>输入输出与关键参数：</strong>${[...(cs.io_hints || []), ...(cs.params || [])]
-                .map((x) => `<code class="ic">${esc(x)}</code>`)
-                .join(" ")}</div>`
-            : ""
-        }
-        ${
-          (cs.logic_points || []).length
-            ? `<div class="cscript-row"><strong>功能实现原理与逻辑：</strong>` +
-              `<div class="cscript-logic">${cs.logic_points.map((lp) => `<div class="li"><span class="dot">•</span><span>${formatInlineMd(lp)}</span></div>`).join("")}</div></div>`
-            : ""
-        }
+        <div class="cscript-row"><strong>目的：</strong>${formatInlineMd(cs.purpose)}</div>
+        <div class="cscript-row"><strong>输入：</strong>${formatInlineMd(cs.inputs)}</div>
+        <div class="cscript-row"><strong>输出：</strong>${formatInlineMd(cs.outputs)}</div>
+        <div class="cscript-row"><strong>过滤/统计原则与方法：</strong>${formatInlineMd(cs.method)}</div>
       </div>`
     )
     .join("");
+}
+
+function renderFilePillBtn(f, extraLabel = "") {
+  const isOpen = state.filePreview?.path === f.path;
+  const isLoading = state.busyFilePath === f.path;
+  return `<button type="button" class="file-pill ${isOpen ? "file-pill-on" : ""}" data-preview-path="${esc(f.path)}" data-uri="${esc(f.uri)}">${esc(f.label)}${extraLabel ? ` (${esc(extraLabel)})` : ""}${isLoading ? " …" : ""}</button>`;
 }
 
 function renderAgentOutputPane(agent) {
@@ -606,7 +792,7 @@ function renderAgentOutputPane(agent) {
   const taskSelectorBar =
     state.tasks.length > 1
       ? `<div class="ins-task-bar">
-          <span class="muted-xs">查看任务：</span>
+          <span class="muted-xs">同项目任务：</span>
           ${state.tasks
             .map(
               (t) =>
@@ -616,12 +802,7 @@ function renderAgentOutputPane(agent) {
         </div>`
       : "";
 
-  const filePills = (ao.files || [])
-    .map(
-      (f) =>
-        `<button type="button" class="file-pill" data-uri="${esc(f.uri)}" data-path="${esc(f.path)}">${esc(f.label)}</button>`
-    )
-    .join("");
+  const filePills = (ao.files || []).map((f) => renderFilePillBtn(f)).join("");
 
   const briefInputRow = ao.show_brief_controls
     ? `<div class="row-gap" style="margin:8px 0;">
@@ -634,6 +815,12 @@ function renderAgentOutputPane(agent) {
 
   const sectionsHtml = (ao.sections || [])
     .map((sec, idx) => {
+      if (sec.kind === "core_commands") {
+        return `
+          <div class="subsec-lbl">${esc(sec.title)}</div>
+          <div class="cscript-list">${renderCoreCommandsHtml(sec.items || [])}</div>
+        `;
+      }
       if (sec.kind === "code") {
         return `
           <div class="subsec-lbl">${esc(sec.title)}</div>
@@ -677,6 +864,7 @@ function renderAgentOutputPane(agent) {
   return `
     ${taskSelectorBar}
     ${filePills ? `<div class="files-wrap" style="margin:8px 0;">${filePills}</div>` : ""}
+    ${renderInlineFilePreviewCard()}
     ${briefInputRow}
     ${
       sectionsHtml ||
@@ -775,7 +963,7 @@ function renderAgentInspector(agent) {
   `;
 }
 
-/* ==================== Tab 2: 全局地图（总览含三选项 + 四态排序：正在运行 -> 未启动 -> 已完成 -> 错误） ==================== */
+/* ==================== Tab 2: 全局地图 ==================== */
 function renderMasterDetailMapTab() {
   const ov = state.overview || {};
   const counts = ov.counts || { total: 0, running: 0, not_started: 0, completed: 0, error: 0 };
@@ -784,7 +972,7 @@ function renderMasterDetailMapTab() {
     return `
       <section class="card empty-card">
         <div class="ins-cn">正在监听当前会话的分析任务</div>
-        <p class="muted">本面板自动探测并隔离展示<strong>当前会话内</strong>的任务。启动立项或执行命令后将自动在此呈现总-分全局地图。</p>
+        <p class="muted">本面板自动定位<strong>当前会话所属项目</strong>及正在运行的任务（仅展示同一项目内的任务，不跨项目混排）。</p>
       </section>
     `;
   }
@@ -792,10 +980,10 @@ function renderMasterDetailMapTab() {
   const masterCard = `
     <section class="card master-card">
       <div class="master-badge-row">
-        <span class="status-chip tone-info">${uiIcon("map", 13)} 总览 · 当前会话课题</span>
+        <span class="status-chip tone-info">${uiIcon("map", 13)} 总览 · 当前项目</span>
         ${
-          ov.project_map_uri
-            ? `<button type="button" class="btn-xs" data-uri="${esc(ov.project_map_uri)}" data-path="${esc(ov.project_map_path)}">PROJECT_MAP.md</button>`
+          ov.project_map_path
+            ? `<button type="button" class="btn-xs" data-preview-path="${esc(ov.project_map_path)}" data-uri="${esc(ov.project_map_uri)}">PROJECT_MAP.md</button>`
             : ""
         }
       </div>
@@ -880,9 +1068,10 @@ function renderMasterDetailMapTab() {
     .join("");
 
   return `
+    ${renderInlineFilePreviewCard()}
     ${masterCard}
     <div class="sublist-header">
-      <span class="muted-xs">分项任务（按 正在运行 → 未启动 → 已完成 → 错误 排序，点击展开查看项）</span>
+      <span class="muted-xs">同项目分项任务（按 正在运行 → 未启动 → 已完成 → 错误 排序，点击展开查看项）</span>
     </div>
     <div class="sublist-grid">${subCards}</div>
   `;
@@ -894,7 +1083,7 @@ function renderTargetHeaderBar() {
     const v = ov.views || {};
     const desc = v.is_running_only
       ? `总览（正在运行的 ${v.focus_count || 0} 个任务）`
-      : `总览（项目汇总 · ${v.focus_count || 0} 个任务）`;
+      : `总览（同项目汇总 · ${v.focus_count || 0} 个任务）`;
     return `
       <div class="target-bar">
         <button type="button" class="btn-xs" data-tab="map">← 全局地图</button>
@@ -951,14 +1140,9 @@ function renderConfirmGateBanner() {
 }
 
 function renderSingleCodeDigestCard(cv, scrollKeyPrefix) {
-  const effCmds = cv.effective_commands || [];
+  const coreCmdBlocks = renderCoreCommandsHtml(cv.core_commands || []);
   const customBlocks = renderCustomScriptBlocksHtml(cv.custom_scripts || []);
-  const allPills = (cv.all_scripts || [])
-    .map(
-      (s) =>
-        `<button type="button" class="file-pill" data-uri="${esc(s.uri)}" data-path="${esc(s.path)}">${uiIcon("code", 12)} ${esc(s.label)} (${s.lines}行)</button>`
-    )
-    .join("");
+  const allPills = (cv.all_scripts || []).map((s) => renderFilePillBtn(s, `${s.lines}行`)).join("");
 
   return `
     <section class="card">
@@ -967,7 +1151,7 @@ function renderSingleCodeDigestCard(cv, scrollKeyPrefix) {
           ${uiIcon("code", 16)}
           <span class="ins-cn">${esc(cv.task_name || "代表性有效代码与逻辑")}</span>
         </div>
-        <span class="status-chip ${cv.reviewer_verified ? "tone-ok" : "tone-muted"}">${esc(cv.version_badge || "代码方案")}${cv.sha_short ? ` · ${esc(cv.sha_short)}` : ""}</span>
+        <span class="status-chip ${cv.reviewer_verified ? "tone-ok" : "tone-muted"}">${esc(cv.version_badge || "代码方案")}</span>
       </div>
 
       ${
@@ -980,10 +1164,10 @@ function renderSingleCodeDigestCard(cv, scrollKeyPrefix) {
       }
 
       ${
-        effCmds.length
+        coreCmdBlocks
           ? `
-          <div class="subsec-lbl">核心工具代表性有效命令</div>
-          <pre class="cb">${esc(effCmds.join("\n"))}</pre>
+          <div class="subsec-lbl">核心生信软件命令、参数与目的</div>
+          <div class="cscript-list">${coreCmdBlocks}</div>
         `
           : ""
       }
@@ -991,7 +1175,7 @@ function renderSingleCodeDigestCard(cv, scrollKeyPrefix) {
       ${
         customBlocks
           ? `
-          <div class="subsec-lbl">自写脚本目的、参数与实现逻辑</div>
+          <div class="subsec-lbl">自写脚本目的、输入输出与方法逻辑</div>
           <div class="cscript-list">${customBlocks}</div>
         `
           : ""
@@ -1001,7 +1185,7 @@ function renderSingleCodeDigestCard(cv, scrollKeyPrefix) {
         !cv.has_code
           ? `<p class="muted">该任务尚未生成可执行脚本。</p>`
           : allPills
-          ? `<div class="files-wrap" style="margin-top:10px;">${allPills}</div>`
+          ? `<div class="subsec-lbl">点击文件名秒级内联预览源码</div><div class="files-wrap">${allPills}</div>`
           : ""
       }
     </section>
@@ -1015,7 +1199,7 @@ function renderCodeViewTab() {
     if (!items.length) {
       return `${renderTargetHeaderBar()}<div class="card"><p class="muted">当前没有正在运行或已生成代码的任务。</p></div>`;
     }
-    return `${renderTargetHeaderBar()}${items.map((cv, idx) => renderSingleCodeDigestCard(cv, `ov-code-${idx}`)).join("")}`;
+    return `${renderTargetHeaderBar()}${renderInlineFilePreviewCard()}${items.map((cv, idx) => renderSingleCodeDigestCard(cv, `ov-code-${idx}`)).join("")}`;
   }
 
   const sel = state.selected;
@@ -1025,6 +1209,7 @@ function renderCodeViewTab() {
   return `
     ${renderTargetHeaderBar()}
     ${renderConfirmGateBanner()}
+    ${renderInlineFilePreviewCard()}
     ${renderSingleCodeDigestCard(sel.code_view || {}, `task-code-${sel.name}`)}
   `;
 }
@@ -1119,8 +1304,8 @@ function renderTaskStatusTab() {
           <span class="fact-val ${sel.co_pi_done ? "txt-ok" : ""}">${sel.co_pi_done ? "✓ 已完成" : "待进行"}</span>
         </div>
         <div class="fact-box">
-          <span class="fact-lbl">代码锁 & 溯源</span>
-          <span class="fact-val ${sel.sha_locked ? "txt-ok" : ""}">${sel.sha_locked ? "✓ 已锁 SHA" : "待锁定"}${sel.provenance_ready ? " · ✓ 已存证" : ""}</span>
+          <span class="fact-lbl">代码签发 & 溯源</span>
+          <span class="fact-val ${sel.sha_locked ? "txt-ok" : ""}">${sel.sha_locked ? "✓ 已签发锁定" : "待签发"}${sel.provenance_ready ? " · ✓ 已存证" : ""}</span>
         </div>
       </div>
       ${
@@ -1160,7 +1345,7 @@ function renderHtmlReportSection(htmlFiles) {
               </div>
               <div class="row-gap">
                 <button type="button" class="btn btn-html" data-open-html="${esc(h.path)}">浏览器打开</button>
-                <button type="button" class="btn-xs" data-uri="${esc(h.uri)}" data-path="${esc(h.path)}">侧栏查看</button>
+                <button type="button" class="btn-xs" data-ext-uri="${esc(h.uri)}" data-path="${esc(h.path)}">侧栏查看</button>
               </div>
             </div>`
           )
@@ -1177,6 +1362,7 @@ function renderResultViewTab() {
     const comp = ov.views?.completed_results || [];
     return `
       ${renderTargetHeaderBar()}
+      ${renderInlineFilePreviewCard()}
       ${renderHtmlReportSection(htmls)}
       ${
         comp.length
@@ -1186,7 +1372,7 @@ function renderResultViewTab() {
               <section class="card">
                 <div class="ins-head">
                   <span class="ins-cn">${esc(c.name)} · 已归档结论</span>
-                  <button type="button" class="btn-xs" data-uri="${esc(c.uri)}" data-path="${esc(c.path)}">打开 README.md</button>
+                  <button type="button" class="btn-xs" data-preview-path="${esc(c.path)}" data-uri="${esc(c.uri)}">预览 README.md</button>
                 </div>
                 <div class="md-box" data-scroll-key="ov-res-${i}">${renderMarkdownLite(c.excerpt)}</div>
               </section>`
@@ -1223,7 +1409,7 @@ function renderResultViewTab() {
   const figPills = figs
     .map(
       (f) =>
-        `<button type="button" class="file-pill" data-uri="${esc(f.uri)}" data-path="${esc(f.path)}">${uiIcon("result", 12)} ${esc(f.label)} (${esc(f.ext)})</button>`
+        `<button type="button" class="file-pill" data-ext-uri="${esc(f.uri)}" data-path="${esc(f.path)}">${uiIcon("result", 12)} ${esc(f.label)} (${esc(f.ext)})</button>`
     )
     .join("");
 
@@ -1254,12 +1440,11 @@ function renderResultViewTab() {
     `
     : "";
 
-  const docPills = (sel.files || [])
-    .map((f) => `<button type="button" class="file-pill" data-uri="${esc(f.uri)}" data-path="${esc(f.path)}">${esc(f.label)}</button>`)
-    .join("");
+  const docPills = (sel.files || []).map((f) => renderFilePillBtn(f)).join("");
 
   return `
     ${renderTargetHeaderBar()}
+    ${renderInlineFilePreviewCard()}
     ${renderHtmlReportSection(htmlFiles)}
     <section class="card">
       <div class="ins-head">
@@ -1280,18 +1465,26 @@ function renderResultViewTab() {
   `;
 }
 
-function renderMultiSessionPinBar() {
-  if (state.cidConfirmed || state.candidateSessions.length <= 1) return "";
+/* 可后退/重新选择的同项目锁定条（每个唯一项目仅 1 条，选择后顶栏始终保留「← 切换项目」后退入口） */
+function renderProjectSwitchBar() {
+  if (state.agentLockedCid || state.candidateSessions.length <= 1) return "";
+  if (state.cidConfirmed && !state.showProjectPicker) return "";
   return `
     <div class="session-bind-bar">
-      <span class="muted-xs">检测到多个并行生信会话，点击锁定本窗口：</span>
+      <span class="muted-xs">选择当前窗口所属项目（仅展示所选项目内的任务）：</span>
       ${state.candidateSessions
         .map((c) => {
           const on = c.conversation_id === state.conversationId ? "session-bind-on" : "";
+          const label = c.title && c.title !== c.project_name ? `${c.project_name} (${c.title})` : c.project_name;
           const runTag = c.running_count > 0 ? ` · 运行中×${c.running_count}` : ` · ${c.task_count}项`;
-          return `<button type="button" class="session-bind-pill ${on}" data-pin-cid="${esc(c.conversation_id)}">${esc(c.title)}${esc(runTag)}</button>`;
+          return `<button type="button" class="session-bind-pill ${on}" data-pin-cid="${esc(c.conversation_id)}">${esc(label)}${esc(runTag)}</button>`;
         })
         .join("")}
+      ${
+        state.cidConfirmed
+          ? `<button type="button" class="btn-xs" id="btn-hide-proj-picker">收起</button>`
+          : ""
+      }
     </div>
   `;
 }
@@ -1335,6 +1528,7 @@ function render(preserveScroll = false) {
 
   const anyWaiting = state.tasks.some((t) => t.waiting_confirm);
   const anyResults = state.tasks.some((t) => t.has_results) || (ov.present_html_files || []).length > 0;
+  const canSwitchProject = !state.agentLockedCid && state.candidateSessions.length > 1;
 
   root.innerHTML = `
     <header class="hdr">
@@ -1343,6 +1537,13 @@ function render(preserveScroll = false) {
           <span class="brand-dot"></span>
           <span class="session-title">${esc(ov.project_name || "当前会话")}</span>
           <span class="muted-xs">(${state.tasks.length} 项)</span>
+          ${
+            canSwitchProject && state.cidConfirmed
+              ? `<button type="button" class="btn-xs" id="btn-toggle-proj-picker" title="返回重新选择当前窗口对应的会话项目">${
+                  state.showProjectPicker ? "收起选择" : "← 切换项目"
+                }</button>`
+              : ""
+          }
         </div>
         <div class="hdr-right">
           <span class="live-indicator" aria-hidden="true">
@@ -1350,7 +1551,7 @@ function render(preserveScroll = false) {
           </span>
         </div>
       </div>
-      ${renderMultiSessionPinBar()}
+      ${renderProjectSwitchBar()}
       ${state.notice ? `<div class="banner banner-ok">${esc(state.notice)}</div>` : ""}
       ${state.error ? `<div class="banner banner-err">${esc(state.error)}</div>` : ""}
       <nav class="tabs" role="tablist">
@@ -1426,7 +1627,7 @@ function jumpFromServerNode() {
   if (srv.jump_scope === "overview") {
     openOverviewTab("status");
   } else if (srv.target_task_dir) {
-    selectTaskAndOpenTab(srv.target_task_dir, "status");
+    switchTaskInstant(srv.target_task_dir, "status", false);
   } else {
     state.tab = "status";
     render(false);
@@ -1492,13 +1693,45 @@ function bindEvents() {
   document.querySelectorAll("[data-tab]").forEach((btn) => {
     btn.onclick = () => {
       state.tab = btn.getAttribute("data-tab");
+      state.filePreview = null;
       state.notice = "";
       render(false);
     };
   });
 
+  const btnToggleProj = document.getElementById("btn-toggle-proj-picker");
+  if (btnToggleProj) {
+    btnToggleProj.onclick = () => {
+      state.showProjectPicker = !state.showProjectPicker;
+      render(true);
+    };
+  }
+  const btnHideProj = document.getElementById("btn-hide-proj-picker");
+  if (btnHideProj) {
+    btnHideProj.onclick = () => {
+      state.showProjectPicker = false;
+      render(true);
+    };
+  }
+
   document.querySelectorAll("[data-pin-cid]").forEach((btn) => {
     btn.onclick = () => bindToCandidateSession(btn.getAttribute("data-pin-cid"));
+  });
+
+  const btnClosePrev = document.getElementById("btn-close-preview");
+  if (btnClosePrev) {
+    btnClosePrev.onclick = () => {
+      state.filePreview = null;
+      render(true);
+    };
+  }
+
+  document.querySelectorAll("[data-preview-path]").forEach((btn) => {
+    btn.onclick = () => previewFileInline(btn.getAttribute("data-preview-path"), btn.getAttribute("data-uri"));
+  });
+
+  document.querySelectorAll("[data-ext-uri]").forEach((btn) => {
+    btn.onclick = () => openFileInExternalEditor(btn.getAttribute("data-ext-uri"), btn.getAttribute("data-path") || "");
   });
 
   const svgSrv = document.getElementById("svg-server-node");
@@ -1526,7 +1759,6 @@ function bindEvents() {
     };
   });
 
-  // 架构图卡片上的双按钮：模型控制 vs 查看产出
   document.querySelectorAll("[data-agent-btn]").forEach((el) => {
     const pickBtn = (ev) => {
       ev.stopPropagation();
@@ -1534,6 +1766,7 @@ function bindEvents() {
       const pane = el.getAttribute("data-agent-pane") || "model";
       if (!k) return;
       state.userPickedAgent = true;
+      if (state.inspectedAgentKey !== k) state.filePreview = null;
       state.inspectedAgentKey = k;
       state.agentPaneMode = pane;
       render(true);
@@ -1552,6 +1785,7 @@ function bindEvents() {
       const k = el.getAttribute("data-agent-node");
       if (!k) return;
       state.userPickedAgent = true;
+      if (state.inspectedAgentKey !== k) state.filePreview = null;
       state.inspectedAgentKey = k;
       render(true);
     };
@@ -1565,15 +1799,10 @@ function bindEvents() {
   });
 
   document.querySelectorAll("[data-ins-task]").forEach((btn) => {
-    btn.onclick = async () => {
+    btn.onclick = () => {
       const td = btn.getAttribute("data-ins-task");
       if (!td || state.selected?.task_dir === td) return;
-      try {
-        await callAppTool("panel_get_task", { task_dir: td }, true);
-      } catch (e) {
-        state.error = e.message;
-        render(true);
-      }
+      switchTaskInstant(td, null, true);
     };
   });
 
@@ -1597,7 +1826,7 @@ function bindEvents() {
       ev.stopPropagation();
       const td = btn.getAttribute("data-task-jump");
       const targetTab = btn.getAttribute("data-target-tab") || "status";
-      selectTaskAndOpenTab(td, targetTab);
+      switchTaskInstant(td, targetTab, false);
     };
   });
 
@@ -1659,10 +1888,6 @@ function bindEvents() {
   if (btnResetAll) {
     btnResetAll.onclick = () => updateAgentModelConfig("all", "", "", true);
   }
-
-  document.querySelectorAll("[data-uri]").forEach((btn) => {
-    btn.onclick = () => openFileInPane(btn.getAttribute("data-uri"), btn.getAttribute("data-path"));
-  });
 
   const btnApprove = document.getElementById("btn-approve");
   if (btnApprove && state.selected) {
@@ -1732,9 +1957,9 @@ setInterval(() => {
   });
 }, 1000);
 
-// 4s zero-token always-on Live sync (skips DOM rebuild if snapshot unchanged or user is typing/selecting text)
+// 4s zero-token background Live sync
 setInterval(async () => {
-  if (!state.initialLoaded || state.busyBrief || state.busyConfirm || state.busyModelKey) return;
+  if (!state.initialLoaded || state.busyBrief || state.busyConfirm || state.busyModelKey || state.busyFilePath) return;
   const activeTag = document.activeElement?.tagName;
   if (activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT") return;
   const selText = typeof window.getSelection === "function" ? String(window.getSelection() || "") : "";
@@ -1745,12 +1970,11 @@ setInterval(async () => {
     const args = {};
     if (state.cidConfirmed && state.conversationId) {
       args.conversation_id = state.conversationId;
+      if (!state.agentLockedCid) args.manual_switch = true;
     } else if (state.hostProjectId) {
       args.host_project_id = state.hostProjectId;
     }
-    if (td) {
-      args.task_dir = td;
-    }
+    if (td) args.task_dir = td;
     const toolName = td && state.cidConfirmed ? "panel_get_task" : "panel_list_tasks";
     const res = await app.callServerTool({
       name: toolName,
@@ -1767,9 +1991,9 @@ app.addEventListener("toolinput", (params) => {
   if (argCid) {
     state.conversationId = String(argCid);
     state.cidConfirmed = true;
-    persistSessionBinding(state.conversationId);
+    state.agentLockedCid = true;
+    persistSessionBinding(state.conversationId, true);
   }
-  render(true);
 });
 app.addEventListener("toolresult", (result) => {
   if (result?.structuredContent) applySnapshot(result.structuredContent, false, false);
@@ -1788,13 +2012,14 @@ app.addEventListener("hostcontextchanged", (ctx) => {
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     extractHostContextHints(ctx);
+    // 仅在宿主未通过 toolresult 推送初始快照时兜底拉取一次，避免重复并发请求拖慢启动
     setTimeout(async () => {
-      if ((!state.initialLoaded || state.cidConfirmed) && app.getHostCapabilities()?.serverTools) {
+      if (!state.initialLoaded && app.getHostCapabilities()?.serverTools) {
         try {
           await callAppTool("panel_list_tasks", {});
         } catch (_e) {}
       }
-    }, 220);
+    }, 650);
   } catch (err) {
     state.error = `连接宿主失败: ${err?.message || err}`;
     render(false);

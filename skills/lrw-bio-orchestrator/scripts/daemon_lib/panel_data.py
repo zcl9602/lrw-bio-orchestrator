@@ -80,6 +80,8 @@ BUCKET_SORT_RANK = {
     "error": 3,
 }
 
+_FIGURES_CACHE: dict[tuple[str, int, float], list[dict[str, Any]]] = {}
+
 
 def file_uri(p: Path) -> str:
     return p.resolve().as_uri()
@@ -205,37 +207,49 @@ def discover_present_html_files(td: Path, proj_root: Path | None = None) -> list
 
 
 def discover_result_figures(td: Path, inline_limit: int = 3) -> list[dict[str, Any]]:
-    figs: list[dict[str, Any]] = []
-    seen: set[Path] = set()
-    inlined = 0
+    cand_files: list[Path] = []
+    seen_p: set[Path] = set()
+    max_mt = 0.0
     for d in (td / "figures", td / "results" / "figures", td / "workspace" / "results" / "figures", td / "workspace" / "figures"):
         if not d.is_dir():
             continue
         for fp in sorted(d.iterdir()):
             if not fp.is_file() or fp.name.startswith("."):
                 continue
-            ext = fp.suffix.lower()
-            if ext not in (".png", ".webp", ".svg", ".pdf"):
+            if fp.suffix.lower() not in (".png", ".webp", ".svg", ".pdf"):
                 continue
             rp = fp.resolve()
-            if rp in seen:
-                continue
-            seen.add(rp)
-            sz = rp.stat().st_size
-            preview_uri = ""
-            if ext in (".png", ".webp") and sz <= 920_000 and inlined < inline_limit:
-                mime = "image/png" if ext == ".png" else "image/webp"
-                preview_uri = f"data:{mime};base64,{base64.b64encode(rp.read_bytes()).decode('ascii')}"
-                inlined += 1
-            figs.append({
-                "label": rp.name,
-                "path": str(rp),
-                "uri": file_uri(rp),
-                "ext": ext.lstrip(".").upper(),
-                "size_kb": round(sz / 1024.0, 1),
-                "preview_data_uri": preview_uri,
-            })
-    return figs[:16]
+            if rp not in seen_p:
+                seen_p.add(rp)
+                cand_files.append(rp)
+                max_mt = max(max_mt, rp.stat().st_mtime)
+
+    cache_key = (str(td.resolve()), len(cand_files), max_mt)
+    if cache_key in _FIGURES_CACHE:
+        return _FIGURES_CACHE[cache_key]
+
+    figs: list[dict[str, Any]] = []
+    inlined = 0
+    for rp in cand_files[:16]:
+        ext = rp.suffix.lower()
+        sz = rp.stat().st_size
+        preview_uri = ""
+        if ext in (".png", ".webp") and sz <= 920_000 and inlined < inline_limit:
+            mime = "image/png" if ext == ".png" else "image/webp"
+            preview_uri = f"data:{mime};base64,{base64.b64encode(rp.read_bytes()).decode('ascii')}"
+            inlined += 1
+        figs.append({
+            "label": rp.name,
+            "path": str(rp),
+            "uri": file_uri(rp),
+            "ext": ext.lstrip(".").upper(),
+            "size_kb": round(sz / 1024.0, 1),
+            "preview_data_uri": preview_uri,
+        })
+    if len(_FIGURES_CACHE) > 48:
+        _FIGURES_CACHE.clear()
+    _FIGURES_CACHE[cache_key] = figs
+    return figs
 
 
 def _collect_recent_log_tail(td: Path, watch: dict[str, Any]) -> str:
@@ -427,6 +441,7 @@ def build_panel_snapshot(
     conversation_id: str | None = None,
     meta: dict[str, Any] | None = None,
     host_project_id: str | None = None,
+    manual_switch_able: bool = False,
 ) -> dict[str, Any]:
     _ = data_dir
     eff_cid, cid_confirmed, candidate_sessions = resolve_session_and_candidates(
@@ -434,6 +449,7 @@ def build_panel_snapshot(
         meta=meta,
         selected_task_dir=selected_task_dir,
         host_project_id=host_project_id,
+        manual_switch_able=manual_switch_able,
     )
     tasks, proj_root, session_has_co_pi, co_pi_excerpt = _discover_session_tasks_full(
         conversation_id=eff_cid,
@@ -603,7 +619,7 @@ def build_panel_snapshot(
         "generated_at": now_iso(),
         "conversation_id": eff_cid,
         "cid_confirmed": cid_confirmed,
-        "candidate_sessions": candidate_sessions if not cid_confirmed else [],
+        "candidate_sessions": candidate_sessions,
         "overview": overview,
         "server_activity": srv_activity,
         "tasks": items,

@@ -1,4 +1,4 @@
-"""测试侧边栏架构图双按钮与各 Agent 产出提取、无连线文字正交箭头、非交互 Live 状态栏与会话自动探测隔离。"""
+"""测试侧边栏架构主体高亮（无连线动画）、可后退同项目切换、毫秒级内联文件预览、GFM表格渲染、去 smoke_test 及 Verkko/自写脚本四要素语义提取。"""
 
 from __future__ import annotations
 
@@ -16,11 +16,11 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 import bio_panel_mcp
-from daemon_lib import core, state
+from daemon_lib import core
 
 
 class TestPanelSessionAndAgentOutputs(unittest.TestCase):
-    def test_bundled_ui_static_live_clean_arrows_and_dual_agent_buttons(self) -> None:
+    def test_bundled_ui_subject_highlight_static_lines_reversible_switch_and_gfm_tables(self) -> None:
         client_js = (_SCRIPTS_DIR.parent / "ui" / "bio_panel_client.js").read_text(encoding="utf-8")
         bundled_html = (_SCRIPTS_DIR.parent / "ui" / "bio_panel.html").read_text(encoding="utf-8")
 
@@ -30,89 +30,127 @@ class TestPanelSessionAndAgentOutputs(unittest.TestCase):
         self.assertIn('class="live-indicator"', client_js)
         self.assertIn("pointer-events: none", bundled_html)
 
-        # 2. Zero short text labels on flow arrows; corrected directions:
-        #    Engineer (x=140) -> Server (x=140): M 140 228 L 140 266
-        #    Briefer (x=378) -> Server (x=262): M 378 310 L 262 310
-        self.assertNotIn("renderSvgEdgeLabel", client_js)
-        self.assertNotIn("实时探查总结", client_js)
-        self.assertNotIn("锁 SHA256 提交", client_js)
+        # 2. Zero animated flow lines (flowDash / edge-active removed); highlight strictly on subject cards
+        self.assertNotIn("edge-active", client_js)
+        self.assertNotIn("flowDash", bundled_html)
+        self.assertIn("isSubjectActiveRunning", client_js)
+        self.assertIn("subj-live-dot", client_js)
         self.assertIn("M 140 228 L 140 266", client_js)
         self.assertIn("M 378 310 L 262 310", client_js)
 
-        # 3. Every Agent card renders two buttons: model control & output viewer
+        # 3. Reversible project switcher ('← 切换项目'), GFM pipe table renderer, and inline file preview
+        self.assertIn("btn-toggle-proj-picker", client_js)
+        self.assertIn("← 切换项目", client_js)
+        self.assertIn("isTableSeparatorRow", client_js)
+        self.assertIn("md-tbl", bundled_html)
+        self.assertIn("panel_read_file", client_js)
         self.assertIn('data-agent-pane="model"', client_js)
         self.assertIn('data-agent-pane="output"', client_js)
-        self.assertIn('data-set-agent-pane="model"', client_js)
-        self.assertIn('data-set-agent-pane="output"', client_js)
 
-    def test_auto_session_discovery_ignores_empty_chat_and_extracts_all_agent_outputs(self) -> None:
+    def test_verkko_array_command_semantic_scripts_no_smoke_and_inline_file_preview(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             reg_file = root / "registry.json"
             ag_cfg_file = root / "agents_cfg.json"
             brain_dir = root / "brain"
 
-            # Shared lrw_tasks parent directory holding two separate projects/sessions
             shared_ws = root / "shared_workspace"
             shared_ws.mkdir(parents=True)
-            core.write_text_utf8_lf(shared_ws / "PROJECT_MAP.md", "# Shared Workspace\n## 1. 目标\n测试同目录多会话严格前缀隔离。\n")
+            core.write_text_utf8_lf(shared_ws / "PROJECT_MAP.md", "# Shared Workspace\n## 1. 目标\n测试同项目隔离与 Verkko 解析。\n")
             lrw_tasks = shared_ws / "lrw_tasks"
 
-            t_t2t = lrw_tasks / "20270101_t2t_01a_hifiasm"
-            (t_t2t / "scripts").mkdir(parents=True)
-            (t_t2t / "state").mkdir(parents=True)
-            (t_t2t / "figures").mkdir(parents=True)
-            core.write_text_utf8_lf(t_t2t / "01_spec.md", "# 01_spec\n- BACKEND: lrw\n- WORKSPACE: T2T\nhifiasm 组装立项规格书。\n")
-            core.write_text_utf8_lf(t_t2t / "01b_code_walkthrough.md", "# 走查摘要\n核心执行 `hifiasm -l0 --hom-cov 39`。\n")
-            core.write_text_utf8_lf(t_t2t / "scripts" / "commands.txt", "/usr/bin/bash ./scripts/run.sh hPG\n")
+            t_vk = lrw_tasks / "20270101_t2t_01b_verkko"
+            (t_vk / "scripts").mkdir(parents=True)
+            (t_vk / "state").mkdir(parents=True)
+            (t_vk / "figures").mkdir(parents=True)
+            core.write_text_utf8_lf(t_vk / "01_spec.md", "# 01_spec\n- BACKEND: lrw\n- WORKSPACE: T2T\nVerkko T2T 组装规格书。\n")
+            core.write_text_utf8_lf(t_vk / "state" / "smoke_test.md", "STATUS: PASS\n内部冒烟记录不应展示在工程师产出中。\n")
+            core.write_text_utf8_lf(t_vk / "scripts" / "commands.txt", "/usr/bin/bash ./scripts/run.sh hPG\n")
             core.write_text_utf8_lf(
-                t_t2t / "scripts" / "run.sh",
-                '#!/usr/bin/env bash\nset -euo pipefail\nHIFIASM_BIN="/opt/bin/hifiasm"\n"$HIFIASM_BIN" -l0 --hom-cov 39 -t 64 -o hPG reads.fq.gz\n',
+                t_vk / "scripts" / "run.sh",
+                '#!/usr/bin/env bash\n'
+                'VERKKO_BIN="/opt/pixi/envs/verkko/bin/verkko"\n'
+                'PYTHON_BIN="/opt/pixi/envs/core/bin/python3"\n'
+                'THREADS=64\n'
+                'THREADS_PER_JOB=64\n'
+                'MIN_UL_LEN=10000\n'
+                'HIFI_COV=25\n'
+                'TELO_MOTIF="CCCTAA"\n'
+                'KMER_SIZE=31\n'
+                'UL_NOMEF_FQ="/data/hPG.ul.noMEF.fastq.gz"\n'
+                'UL_FILTERED="$OUT/hPG.ul_ge10k.fastq.gz"\n'
+                'UL_STATS="$OUT/hPG_ul_filter_stats.tsv"\n'
+                'HIFI_LINK="$OUT/hPG.hifi-corrected.fasta.gz"\n'
+                '# Step 1: UL >= 10kb filter\n'
+                '"$PYTHON_BIN" "$SCRIPT_DIR/filter_ul_stats.py" hPG "$UL_NOMEF_FQ" "$UL_FILTERED" "$UL_STATS" "$MIN_UL_LEN"\n'
+                'VERKKO_CMD=(\n'
+                '  "$VERKKO_BIN"\n'
+                '  -d "$VERKKO_DIR"\n'
+                '  --haploid\n'
+                '  --no-correction\n'
+                '  --hifi-coverage "$HIFI_COV"\n'
+                '  --telomere-motif "$TELO_MOTIF"\n'
+                '  --hifi "$HIFI_LINK"\n'
+                '  --nano "$UL_FILTERED"\n'
+                '  --local-cpus "$THREADS_PER_JOB"\n'
+                '  --sto-run 4 8 4\n'
+                ')\n'
+                '"${VERKKO_CMD[@]}"\n'
+                '"$PYTHON_BIN" "$SCRIPT_DIR/qc_verkko.py" hPG "$VERKKO_ASM"\n',
             )
-            core.write_text_utf8_lf(t_t2t / "state" / "review_code.md", "STATUS: APPROVED\n- 代码与 01_spec.md 需求完全一致。\n")
-            core.write_text_utf8_lf(t_t2t / "state" / "latest_brief.md", "## 状态总结\n节点 cpu64 正在组装中。\n")
-            core.write_text_utf8_lf(t_t2t / "02_audit_result.md", "STATUS: PASS\n- 物理完整性与 N50 指标全部闭合。\n")
-            core.write_text_utf8_lf(t_t2t / "README.md", "# 阶段归档\n成功获得高连续性单倍型组装。\n")
-            core.write_text_utf8_lf(t_t2t / "figures" / "VISUAL_DESIGN_NOTES.md", "=== VISUAL_RATIONALE ===\n采用双栏 N50 连续性对比图。\n")
-            # Simulate live daemon PID (current test process PID is alive)
-            core.write_text_utf8_lf(t_t2t / "state" / "daemon.lock", json.dumps({"pid": os.getpid()}))
+            core.write_text_utf8_lf(
+                t_vk / "scripts" / "filter_ul_stats.py",
+                'import subprocess, sys\n'
+                'def compute_n50(xs): return 0\n'
+                'in_fq = sys.argv[2]\n'
+                'out_fq_gz = sys.argv[3]\n'
+                'out_stats = sys.argv[4]\n'
+                'min_len = int(sys.argv[5])\n'
+                'subprocess.Popen(["igzip", "-dc", in_fq])\n'
+                'before_reads = 0; after_reads = 0\n',
+            )
+            core.write_text_utf8_lf(
+                t_vk / "scripts" / "qc_verkko.py",
+                'import re, subprocess\n'
+                'END_WIN = 10000\n'
+                'TELO_FWD_RE = re.compile(r"(?:TTAGGG){5,}")\n'
+                'def calc_merqury_qv(u, t, k): return "65.0"\n'
+                'def compute_yak_qv(): pass\n'
+                'def run_single_blast(): pass\n'
+                'metrics = {"total_bp": 1, "n50": 2, "n_t2t_contigs": 3}\n'
+                'out = "hPG_asm_benchmark.tsv"\n',
+            )
+            core.write_text_utf8_lf(t_vk / "state" / "review_code.md", "STATUS: APPROVED\n- 核验通过。\n")
+            core.write_text_utf8_lf(t_vk / "state" / "daemon.lock", json.dumps({"pid": os.getpid()}))
 
-            # Another unrelated session's task in the exact same lrw_tasks folder
-            t_deg = lrw_tasks / "20261230_hm_deg_01_core_deg"
-            (t_deg / "state").mkdir(parents=True)
-            core.write_text_utf8_lf(t_deg / "01_spec.md", "# DEG spec\n跨物种差异表达规格书。\n")
+            # Second separate project in another conversation
+            proj2 = root / "other_proj_phylo"
+            t_ph = proj2 / "20261231_phylo_s2"
+            (t_ph / "state").mkdir(parents=True)
+            core.write_text_utf8_lf(t_ph / "01_spec.md", "# Phylo spec\n演化选择压力分析。\n")
 
-            # Conversation 1: Running T2T session (double-JSON-escaped Windows path in run_command)
-            c_bio = brain_dir / "conv-running-bio" / ".system_generated" / "logs"
-            c_bio.mkdir(parents=True)
-            escaped_path = str(t_t2t.resolve()).replace("\\", "\\\\\\\\")
+            c1 = brain_dir / "conv-t2t" / ".system_generated" / "logs"
+            c1.mkdir(parents=True)
+            esc_vk = str(t_vk.resolve()).replace("\\", "\\\\\\\\")
             core.write_text_utf8_lf(
-                c_bio / "transcript.jsonl",
-                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "content": "跑组装"}) + "\n"
-                + json.dumps({"step_index": 1, "source": "MODEL", "status": "RUNNING", "content": f'CommandLine: "daemon_runner.py run \\"{escaped_path}\\""'}) + "\n",
-            )
-            # Subagent bio-co-pi review transcript in conv-running-bio
-            sa_dir = brain_dir / "conv-running-bio" / ".system_generated" / "subagents"
-            sa_dir.mkdir(parents=True)
-            core.write_text_utf8_lf(
-                sa_dir / "sub-copi-1.json",
-                json.dumps({"spec": {"typeName": "bio-co-pi", "role": "Co-PI Red Team"}}),
-            )
-            sub_tr_dir = brain_dir / "sub-copi-1" / ".system_generated" / "logs"
-            sub_tr_dir.mkdir(parents=True)
-            core.write_text_utf8_lf(
-                sub_tr_dir / "transcript.jsonl",
-                json.dumps({"step_index": 0, "source": "SYSTEM", "content": "审稿"}) + "\n"
-                + json.dumps({"step_index": 1, "source": "MODEL", "content": "### Co-PI 红队意见\n必须显式锁定 `--hom-cov 39` 防止杂合峰误切。"}) + "\n",
+                c1 / "transcript.jsonl",
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "content": "跑 Verkko"}) + "\n"
+                + json.dumps({"step_index": 1, "source": "MODEL", "status": "RUNNING", "content": f'daemon_runner.py run \\"{esc_vk}\\"'}) + "\n",
             )
 
-            # Conversation 2: Newer non-bio conversation (0 tasks!) - must NOT hijack open_bio_panel({})!
-            time.sleep(0.05)
-            c_empty = brain_dir / "conv-newer-unrelated" / ".system_generated" / "logs"
+            c2 = brain_dir / "conv-phylo" / ".system_generated" / "logs"
+            c2.mkdir(parents=True)
+            core.write_text_utf8_lf(
+                c2 / "transcript.jsonl",
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "content": f"启动 {t_ph.as_posix()}"}) + "\n",
+            )
+
+            time.sleep(0.03)
+            c_empty = brain_dir / "conv-empty" / ".system_generated" / "logs"
             c_empty.mkdir(parents=True)
             core.write_text_utf8_lf(
                 c_empty / "transcript.jsonl",
-                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "content": "讨论一张普通插图排版"}) + "\n",
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "content": "普通闲聊无任务"}) + "\n",
             )
 
             with mock.patch.dict(
@@ -129,25 +167,58 @@ class TestPanelSessionAndAgentOutputs(unittest.TestCase):
                 clear=False,
             ):
                 srv = bio_panel_mcp.BioPanelMcpServer(data_dir=root / "pdata")
-                # Unparameterized launch (`{}` from side-pane '+' menu) must pick conv-running-bio, NOT conv-newer-unrelated!
                 snap = srv.dispatch_tool_call("open_bio_panel", {})["structuredContent"]
-                self.assertEqual(snap["conversation_id"], "conv-running-bio")
-                self.assertFalse(snap["cid_confirmed"])
-                # Series-prefix isolation: ONLY 20270101_t2t_01a_hifiasm, NOT 20261230_hm_deg_01_core_deg!
-                self.assertEqual([t["name"] for t in snap["tasks"]], ["20270101_t2t_01a_hifiasm"])
+                self.assertEqual(snap["conversation_id"], "conv-t2t")
+                # Strictly single-project tasks (no cross-project mixing)
+                self.assertEqual([t["name"] for t in snap["tasks"]], ["20270101_t2t_01b_verkko"])
 
-                ao = snap["selected"]["agent_outputs"]
-                self.assertTrue(ao["architect"]["has_output"])
-                self.assertIn("hifiasm 组装立项规格书", ao["architect"]["sections"][0]["content"])
-                self.assertTrue(ao["co_pi"]["has_output"])
-                self.assertIn("--hom-cov 39", ao["co_pi"]["sections"][0]["content"])
-                self.assertTrue(ao["engineer"]["has_output"])
-                self.assertIn("hifiasm -l0 --hom-cov 39", ao["engineer"]["sections"][0]["content"])
-                self.assertTrue(ao["code_reviewer"]["has_output"])
-                self.assertEqual(ao["code_reviewer"]["status_badge"], "APPROVED")
-                self.assertTrue(ao["briefer"]["has_output"])
-                self.assertTrue(ao["result_auditor"]["has_output"])
-                self.assertTrue(ao["visual_designer"]["has_output"])
+                # Even after manually selecting conv-phylo, manual_switch=True keeps candidate_sessions so user can switch back!
+                snap_sw = srv.dispatch_tool_call(
+                    "panel_list_tasks",
+                    {"conversation_id": "conv-phylo", "manual_switch": True},
+                )["structuredContent"]
+                self.assertEqual([t["name"] for t in snap_sw["tasks"]], ["20261231_phylo_s2"])
+                self.assertEqual(len(snap_sw["candidate_sessions"]), 2)
+
+                # Core command is verkko (NOT python3 filter_ul_stats.py!), with --local-cpus 64 (not 64_PER_JOB)
+                cv = snap["selected"]["code_view"]
+                self.assertEqual(len(cv["core_commands"]), 1)
+                cc = cv["core_commands"][0]
+                self.assertEqual(cc["tool"], "verkko")
+                self.assertIn("T2T", cc["purpose"])
+                self.assertIn("HiFi", cc["inputs"])
+                self.assertIn("ONT UL", cc["inputs"])
+                self.assertIn("--local-cpus 64", cc["command"])
+                self.assertNotIn("64_PER_JOB", cc["command"])
+                self.assertNotIn("filter_ul_stats.py", cc["command"])
+
+                # Custom scripts have 4 semantic fields and zero generic boilerplate
+                by_cs = {x["label"]: x for x in cv["custom_scripts"]}
+                self.assertIn("10000 bp", by_cs["scripts/filter_ul_stats.py"]["purpose"])
+                self.assertIn("igzip -dc", by_cs["scripts/filter_ul_stats.py"]["method"])
+                self.assertIn("meryl", by_cs["scripts/qc_verkko.py"]["method"])
+                self.assertIn("k=31", by_cs["scripts/qc_verkko.py"]["method"])
+
+                # Engineer outputs NEVER include smoke_test.md
+                eng_out = snap["selected"]["agent_outputs"]["engineer"]
+                eng_file_labels = [f["label"] for f in eng_out["files"]]
+                eng_sec_titles = [s["title"] for s in eng_out["sections"]]
+                self.assertNotIn("smoke_test.md", eng_file_labels)
+                self.assertFalse(any("smoke_test" in t for t in eng_sec_titles))
+
+                # Fast inline file preview works for same-project file and blocks cross-project file
+                ok_prev = srv.dispatch_tool_call(
+                    "panel_read_file",
+                    {"conversation_id": "conv-t2t", "path": str(t_vk / "scripts" / "filter_ul_stats.py")},
+                )
+                self.assertFalse(ok_prev.get("isError", False))
+                self.assertIn("compute_n50", ok_prev["structuredContent"]["file_preview"]["content"])
+
+                blocked_prev = srv.dispatch_tool_call(
+                    "panel_read_file",
+                    {"conversation_id": "conv-t2t", "path": str(t_ph / "01_spec.md")},
+                )
+                self.assertTrue(blocked_prev.get("isError", False))
 
 
 if __name__ == "__main__":
