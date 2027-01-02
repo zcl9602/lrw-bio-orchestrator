@@ -16,7 +16,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 import bio_panel_mcp
-from daemon_lib import core
+from daemon_lib import core, panel_disk_cache
 
 
 class TestPanelSessionAndAgentOutputs(unittest.TestCase):
@@ -230,6 +230,37 @@ class TestPanelSessionAndAgentOutputs(unittest.TestCase):
                     {"conversation_id": "conv-t2t", "path": str(t_ph / "01_spec.md")},
                 )
                 self.assertTrue(blocked_prev.get("isError", False))
+
+    def test_persistent_panel_fast_cache_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_fp = Path(tmp) / "panel_fast_cache.json"
+            with mock.patch.dict(
+                "os.environ",
+                {
+                    "LRW_BIO_PANEL_FAST_CACHE": str(cache_fp),
+                    "LRW_BIO_TASK_REGISTRY": "",
+                    "LRW_BIO_BRAIN_DIR": "",
+                },
+                clear=False,
+            ):
+                panel_disk_cache._LOADED = False
+                panel_disk_cache._DIRTY = False
+                panel_disk_cache._STORE = {"transcripts": {}, "code_views": {}}
+
+                panel_disk_cache.put_disk_transcript_cache("cid1:1:10.0:100:0.0", {"tasks": ["t1"], "has_co_pi": True})
+                panel_disk_cache.put_disk_code_view_cache("td1:sha1", {"task_name": "demo_stage", "has_code": True})
+                panel_disk_cache.flush_panel_disk_cache()
+                self.assertTrue(cache_fp.is_file())
+
+                # Simulate brand-new cold process restart
+                panel_disk_cache._LOADED = False
+                panel_disk_cache._STORE = {"transcripts": {}, "code_views": {}}
+                tr_hit = panel_disk_cache.get_disk_transcript_cache("cid1:1:10.0:100:0.0")
+                cv_hit = panel_disk_cache.get_disk_code_view_cache("td1:sha1")
+                self.assertIsNotNone(tr_hit)
+                self.assertTrue(tr_hit["has_co_pi"])
+                self.assertIsNotNone(cv_hit)
+                self.assertEqual(cv_hit["task_name"], "demo_stage")
 
 
 if __name__ == "__main__":

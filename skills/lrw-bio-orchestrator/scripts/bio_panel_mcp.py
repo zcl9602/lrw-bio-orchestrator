@@ -11,7 +11,7 @@ import os
 import subprocess
 import sys
 import threading
-import webbrowser
+import time
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +35,6 @@ from daemon_lib.panel_data import (
     is_task_daemon_alive,
 )
 from daemon_lib.panel_session import project_root_of_task, resolve_session_and_candidates
-from daemon_lib.panel_extract import run_overview_multi_task_brief
 from daemon_lib.state import (
     calc_scripts_sha256,
     load_watch_state,
@@ -83,6 +82,8 @@ def handle_run_brief(
         ]
         targets = running if running else tasks[:6]
         eff_root = proj_root or targets[0].parent
+        from daemon_lib.panel_extract import run_overview_multi_task_brief
+
         run_overview_multi_task_brief(
             running_tasks=targets,
             proj_root=eff_root,
@@ -303,6 +304,8 @@ def handle_open_html_report(
     opened = False
     if _has_gui_session():
         try:
+            import webbrowser
+
             opened = bool(webbrowser.open(hp.as_uri()))
         except Exception:
             opened = False
@@ -465,13 +468,21 @@ class BioPanelMcpServer:
         self.data_dir = data_dir
         self.html_path = (html_path or Path(os.environ.get("LRW_BIO_PANEL_HTML", str(DEFAULT_HTML_PATH)))).resolve()
         self._write_lock = threading.Lock()
+        self._snap_lock = threading.RLock()
+        self._first_call_seen = False
         self._workers: list[threading.Thread] = []
         if not (os.environ.get("LRW_BIO_TASK_REGISTRY") or os.environ.get("LRW_BIO_BRAIN_DIR")):
             threading.Thread(target=self._prewarm_caches, daemon=True).start()
 
     def _prewarm_caches(self) -> None:
+        # 错开 250ms：若服务因用户点击 open_bio_panel 刚被拉起，直接让位给主请求，杜绝冷启动双线程抢盘
+        time.sleep(0.25)
+        if self._first_call_seen:
+            return
         try:
-            build_panel_snapshot(self.data_dir)
+            with self._snap_lock:
+                if not self._first_call_seen:
+                    build_panel_snapshot(self.data_dir)
         except Exception:
             pass
 
@@ -498,34 +509,21 @@ class BioPanelMcpServer:
         args: dict[str, Any],
         meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        self._first_call_seen = True
         try:
             explicit_cid = str(args.get("conversation_id") or "").strip() or None
             host_pid = str(args.get("host_project_id") or "").strip() or None
             manual_sw = bool(args.get("manual_switch", False))
-            cid, cid_confirmed, _ = resolve_session_and_candidates(
-                explicit_cid=explicit_cid,
-                meta=meta,
-                selected_task_dir=str(args.get("task_dir") or "") or None,
-                host_project_id=host_pid,
-                manual_switch_able=manual_sw,
-            )
-            pass_cid = cid if cid_confirmed else None
-            if name == "panel_read_file":
-                fprev = handle_read_local_file(
-                    str(args["path"]),
-                    str(args.get("task_dir") or ""),
-                    conversation_id=cid,
-                )
-                return {"content": [{"type": "text", "text": "已读取文件预览"}], "structuredContent": fprev}
             if name in ("open_bio_panel", "panel_list_tasks"):
-                snap = build_panel_snapshot(
-                    self.data_dir,
-                    selected_task_dir=args.get("task_dir"),
-                    conversation_id=pass_cid,
-                    meta=meta,
-                    host_project_id=host_pid,
-                    manual_switch_able=manual_sw,
-                )
+                with self._snap_lock:
+                    snap = build_panel_snapshot(
+                        self.data_dir,
+                        selected_task_dir=args.get("task_dir"),
+                        conversation_id=explicit_cid,
+                        meta=meta,
+                        host_project_id=host_pid,
+                        manual_switch_able=manual_sw,
+                    )
                 sel = snap.get("selected")
                 txt = (
                     f"LRW Bio 会话面板已绑定（当前会话项目共 {len(snap['tasks'])} 个任务"
@@ -534,15 +532,31 @@ class BioPanelMcpServer:
                 )
                 return {"content": [{"type": "text", "text": txt}], "structuredContent": snap}
             if name == "panel_get_task":
-                snap = build_panel_snapshot(
-                    self.data_dir,
-                    selected_task_dir=str(args["task_dir"]),
-                    conversation_id=pass_cid,
-                    meta=meta,
-                    host_project_id=host_pid,
-                    manual_switch_able=manual_sw,
-                )
+                with self._snap_lock:
+                    snap = build_panel_snapshot(
+                        self.data_dir,
+                        selected_task_dir=str(args["task_dir"]),
+                        conversation_id=explicit_cid,
+                        meta=meta,
+                        host_project_id=host_pid,
+                        manual_switch_able=manual_sw,
+                    )
                 return {"content": [{"type": "text", "text": "已刷新任务详情"}], "structuredContent": snap}
+
+            cid, cid_confirmed, _ = resolve_session_and_candidates(
+                explicit_cid=explicit_cid,
+                meta=meta,
+                selected_task_dir=str(args.get("task_dir") or "") or None,
+                host_project_id=host_pid,
+                manual_switch_able=manual_sw,
+            )
+            if name == "panel_read_file":
+                fprev = handle_read_local_file(
+                    str(args["path"]),
+                    str(args.get("task_dir") or ""),
+                    conversation_id=cid,
+                )
+                return {"content": [{"type": "text", "text": "已读取文件预览"}], "structuredContent": fprev}
             if name == "panel_run_brief":
                 snap = handle_run_brief(
                     str(args.get("task_dir") or ""),

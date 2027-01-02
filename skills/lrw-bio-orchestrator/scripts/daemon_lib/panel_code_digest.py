@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
 from pathlib import Path
 from typing import Any
 
 from .core import read_text_utf8
+from .panel_disk_cache import get_disk_code_view_cache, put_disk_code_view_cache
 from .state import calc_scripts_sha256, list_clean_script_files
 from .walkthrough import WALKTHROUGH_FILENAME, WALKTHROUGH_WAIT_NOTICE
 
@@ -489,12 +491,13 @@ def _SynthesizePythonSemantics(
                     fn_docstrings.append(fdoc.splitlines()[0].strip())
             elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
                 tname = node.targets[0].id
-                val_seg = (ast.get_source_segment(txt, node.value) or "").strip()
-                if tname.isupper() and len(val_seg) <= 80:
-                    const_map[tname] = val_seg
-                m_arg = re.search(r"sys\.argv\[(\d+)\]", val_seg)
-                if m_arg:
-                    argv_names[int(m_arg.group(1))] = tname
+                if tname.isupper() or isinstance(node.value, (ast.Subscript, ast.Call)):
+                    val_seg = ast.unparse(node.value).strip()
+                    if tname.isupper() and len(val_seg) <= 80:
+                        const_map[tname] = val_seg
+                    m_arg = re.search(r"sys\.argv\[(\d+)\]", val_seg)
+                    if m_arg:
+                        argv_names[int(m_arg.group(1))] = tname
             elif isinstance(node, ast.Dict):
                 for k_node in node.keys:
                     if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str):
@@ -712,8 +715,8 @@ def analyze_custom_scripts_semantic(
 
 
 def build_final_code_view_cached(td: Path, watch: dict[str, Any]) -> dict[str, Any]:
-    """构建带内存缓存的「代码查看」结构化摘要（毫秒级命中，文件变更自动失效更新）。"""
-    td = td.resolve()
+    """构建带内存缓存与跨进程持久化缓存的「代码查看」结构化摘要（毫秒级命中，文件变更自动失效更新）。"""
+    td = Path(os.path.abspath(str(td)))
     scripts_dir = td / "scripts"
     cur_sha, per_file_sha = calc_scripts_sha256(scripts_dir)
     approved_sha = str(watch.get("approved_sha256") or "")
@@ -729,6 +732,12 @@ def build_final_code_view_cached(td: Path, watch: dict[str, Any]) -> dict[str, A
     cached = _CODE_VIEW_CACHE.get(cache_key)
     if cached is not None:
         return cached
+
+    disk_key = f"{td}:{cur_sha}:{wt_mtime:.3f}:{spec_mtime:.3f}:{approved_sha}:{confirmed_sha}:{phase}"
+    disk_hit = get_disk_code_view_cache(disk_key)
+    if disk_hit is not None:
+        _CODE_VIEW_CACHE[cache_key] = disk_hit
+        return disk_hit
 
     hist = watch.get("code_confirm_history") if isinstance(watch.get("code_confirm_history"), list) else []
     last_conf = hist[-1] if hist and isinstance(hist[-1], dict) else {}
@@ -780,4 +789,5 @@ def build_final_code_view_cached(td: Path, watch: dict[str, Any]) -> dict[str, A
     if len(_CODE_VIEW_CACHE) > 96:
         _CODE_VIEW_CACHE.clear()
     _CODE_VIEW_CACHE[cache_key] = result
+    put_disk_code_view_cache(disk_key, result)
     return result

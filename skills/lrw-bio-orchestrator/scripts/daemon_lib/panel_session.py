@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import time
-import urllib.request
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
 from .core import IS_WINDOWS, read_text_utf8
+from .panel_disk_cache import get_disk_transcript_cache, put_disk_transcript_cache
 from .project_map import resolve_project_map_path
 from .state import (
     detect_current_conversation_id,
@@ -30,20 +31,41 @@ _PATH_TOKEN_RE = re.compile(
     r"(?:file:///[A-Za-z0-9_./:\\~%-]+|[A-Za-z]:(?:\\+|/)[A-Za-z0-9_./\\~-]+|/(?:home|Users|share|data|mnt|work|scratch|projects?|var|opt|lustre|gpfs)[A-Za-z0-9_./~-]+)"
 )
 _TASK_SERIES_PREFIX_RE = re.compile(r"^(\d{8}[_-][A-Za-z0-9]+)[_-]")
+_LVL2_CONTAINER_RE = re.compile(r"^(?:stage|task|run|\d{2,8}[_-])", re.I)
+_LVL2_CONTAINER_NAMES = {"tasks", "lrw_tasks", "stages", "subtasks", "runs", "analyses", "pipelines", "work"}
+_NOISE_PATH_FRAGMENTS = (
+    "/.venv/", "\\.venv\\", "/.cache/", "\\.cache\\", "/.pixi/", "\\.pixi\\",
+    "/.rustup/", "\\.rustup\\", "/node_modules/", "\\node_modules\\",
+    "/program files", "\\program files", "/codex/tools", "\\codex\\tools",
+    "/antigravity/brain/", "\\antigravity\\brain\\",
+    "/plugins/lrw-bio-orchestrator", "\\plugins\\lrw-bio-orchestrator",
+    "scratch/lrw-bio-orchestrator", "scratch\\lrw-bio-orchestrator",
+)
+_TASK_MARKER_FILES = ("state/job_watch.json", "01_spec.md", "01_method_draft.md", "00_request.md", WALKTHROUGH_FILENAME)
 
 _LS_CACHE: dict[str, Any] = {"ts": 0.0, "by_id": {}}
 _CANDIDATES_CACHE: dict[str, Any] = {"ts": 0.0, "pid": "", "items": []}
 _PATH_NORM_CACHE: dict[str, Path | None] = {}
+_IS_TASK_DIR_CACHE: dict[str, tuple[float, bool]] = {}
+_PROJ_ROOT_CACHE: dict[str, tuple[float, Path]] = {}
+_REGISTRY_CACHE: dict[str, Any] = {"key": None, "entries": []}
 _TRANSCRIPT_SCAN_CACHE: dict[tuple[str, bool, float, int, float], dict[str, Any]] = {}
 
 
 def is_task_dir(p: Path) -> bool:
-    if not p.is_dir():
-        return False
-    return any(
-        (p / rel).is_file()
-        for rel in ("state/job_watch.json", "01_spec.md", "01_method_draft.md", "00_request.md", WALKTHROUGH_FILENAME)
-    )
+    s = str(p)
+    use_ttl = not (os.environ.get("LRW_BIO_TASK_REGISTRY") or os.environ.get("LRW_BIO_BRAIN_DIR"))
+    now = time.time()
+    if use_ttl:
+        hit = _IS_TASK_DIR_CACHE.get(s)
+        if hit is not None and now - hit[0] < 2.5:
+            return hit[1]
+    ok = os.path.isdir(s) and any(os.path.isfile(os.path.join(s, rel)) for rel in _TASK_MARKER_FILES)
+    if use_ttl:
+        if len(_IS_TASK_DIR_CACHE) > 2048:
+            _IS_TASK_DIR_CACHE.clear()
+        _IS_TASK_DIR_CACHE[s] = (now, ok)
+    return ok
 
 
 def is_task_daemon_alive(task_dir: Path) -> bool:
@@ -102,29 +124,45 @@ def extract_meta_conversation_info(meta: dict[str, Any] | None) -> tuple[str, st
 
 
 def query_ls_conversations() -> dict[str, dict[str, Any]]:
-    """当 ANTIGRAVITY_LS_ADDRESS 可用时读取活跃会话标题与运行状态（缓存 4 秒，超时 0.6 秒静默降级）。"""
+    """直连 127.0.0.1 读取活跃会话标题与状态（绕过 Windows 注册表代理扫描与 localhost IPv6 超时，耗时 ~2ms）。"""
     if os.environ.get("LRW_BIO_TASK_REGISTRY") or os.environ.get("LRW_BIO_BRAIN_DIR"):
         return {}
     now = time.time()
-    if now - float(_LS_CACHE.get("ts") or 0.0) < 4.0 and _LS_CACHE.get("by_id"):
-        return dict(_LS_CACHE["by_id"])
+    if now - float(_LS_CACHE.get("ts") or 0.0) < 4.0:
+        return dict(_LS_CACHE.get("by_id") or {})
     addr = str(os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
     tok = str(os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
-    if not addr or not tok or addr == "test.invalid":
+    if not addr or not tok or addr == "test.invalid" or ":" not in addr:
+        _LS_CACHE["ts"] = now
+        _LS_CACHE["by_id"] = {}
         return {}
-    req = urllib.request.Request(
-        f"http://{addr}/product.v1.ConversationService/ListConversations",
-        data=json.dumps({"pageSize": 25, "includeArchived": False}).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": tok,
-        },
-        method="POST",
-    )
+    host_raw, port_raw = addr.rsplit(":", 1)
+    host = "127.0.0.1" if host_raw.strip().lower() in ("localhost", "[::1]", "::1") else host_raw.strip()
     try:
-        with urllib.request.urlopen(req, timeout=0.6) as resp:
-            doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+        port = int(port_raw.strip())
+    except ValueError:
+        _LS_CACHE["ts"] = now
+        return {}
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=0.2)
+        conn.request(
+            "POST",
+            "/product.v1.ConversationService/ListConversations",
+            body=b'{"pageSize":25,"includeArchived":false}',
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": tok,
+                "x-codeium-csrf-token": tok,
+            },
+        )
+        resp = conn.getresponse()
+        raw_bytes = resp.read()
+        if resp.status != 200:
+            _LS_CACHE["ts"] = now
+            return {}
+        doc = json.loads(raw_bytes.decode("utf-8", errors="replace"))
         by_id: dict[str, dict[str, Any]] = {}
         for c in (doc.get("conversations") or []):
             cid = str(c.get("id") or "").strip()
@@ -143,7 +181,14 @@ def query_ls_conversations() -> dict[str, dict[str, Any]]:
         _LS_CACHE["by_id"] = by_id
         return by_id
     except Exception:
+        _LS_CACHE["ts"] = now
         return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _is_interactive_root_conversation(conv_dir: Path, child_ids: set[str]) -> bool:
@@ -187,11 +232,14 @@ def _normalize_candidate_path(raw: str) -> Path | None:
     # 彻底还原多层 JSON 转义反斜杠（如 C:\\\\workspace\\\\project\\\\... -> C:\workspace\project\...）
     if re.match(r"^[A-Za-z]:\\", s):
         s = re.sub(r"\\{2,}", r"\\", s).rstrip("\\\"'")
+    s_low = s.lower()
+    if any(frag in s_low for frag in _NOISE_PATH_FRAGMENTS):
+        _PATH_NORM_CACHE[raw] = None
+        return None
     res: Path | None = None
     try:
-        p = Path(s).expanduser()
-        if p.exists():
-            res = p.resolve()
+        if os.path.exists(s):
+            res = Path(os.path.abspath(s))
     except Exception:
         res = None
     if len(_PATH_NORM_CACHE) > 4096:
@@ -201,12 +249,23 @@ def _normalize_candidate_path(raw: str) -> Path | None:
 
 
 def project_root_of_task(td: Path) -> Path:
-    sf = td / "01_spec.md"
+    key = os.path.abspath(str(td))
+    use_ttl = not (os.environ.get("LRW_BIO_TASK_REGISTRY") or os.environ.get("LRW_BIO_BRAIN_DIR"))
+    now = time.time()
+    if use_ttl:
+        hit = _PROJ_ROOT_CACHE.get(key)
+        if hit is not None and now - hit[0] < 3.0:
+            return hit[1]
+    td_abs = Path(key)
+    sf = td_abs / "01_spec.md"
     smeta = parse_spec_header(sf) if sf.is_file() else None
-    pm = resolve_project_map_path(td, spec_meta=smeta)
-    if pm.is_file():
-        return pm.parent.resolve()
-    return td.parent.resolve()
+    pm = resolve_project_map_path(td_abs, spec_meta=smeta)
+    root = Path(os.path.abspath(str(pm.parent))) if pm.is_file() else Path(os.path.abspath(str(td_abs.parent)))
+    if use_ttl:
+        if len(_PROJ_ROOT_CACHE) > 512:
+            _PROJ_ROOT_CACHE.clear()
+        _PROJ_ROOT_CACHE[key] = (now, root)
+    return root
 
 
 def _scan_project_stage_tasks(
@@ -249,7 +308,7 @@ def _scan_project_stage_tasks(
             if rp not in out_set:
                 out_set.add(rp)
                 out_list.append(rp)
-        elif not is_task_dir(rp):
+        elif (ch.name.lower() in _LVL2_CONTAINER_NAMES or _LVL2_CONTAINER_RE.match(ch.name)) and not is_task_dir(rp):
             try:
                 lvl2 = sorted(rp.iterdir())
             except Exception:
@@ -341,6 +400,20 @@ def scan_conversation_transcript_context(conversation_id: str, *, fast_only: boo
     cached = _TRANSCRIPT_SCAN_CACHE.get(cache_key)
     if cached is not None:
         return cached
+
+    disk_key = f"{conversation_id}:{int(fast_only)}:{main_mtime:.3f}:{main_size}:{max_tlog_mtime:.3f}"
+    disk_hit = get_disk_transcript_cache(disk_key)
+    if disk_hit is not None:
+        restored = {
+            "tasks": [Path(p) for p in (disk_hit.get("tasks") or []) if is_task_dir(Path(p))],
+            "proj_roots": [Path(p) for p in (disk_hit.get("proj_roots") or []) if os.path.isdir(p)],
+            "has_co_pi": bool(disk_hit.get("has_co_pi")),
+            "co_pi_excerpt": str(disk_hit.get("co_pi_excerpt") or ""),
+            "is_plugin_dev": bool(disk_hit.get("is_plugin_dev")),
+            "max_log_mtime": float(disk_hit.get("max_log_mtime") or 0.0),
+        }
+        _TRANSCRIPT_SCAN_CACHE[cache_key] = restored
+        return restored
 
     if not fast_only:
         sa_dir = conv_root / ".system_generated" / "subagents"
@@ -435,7 +508,56 @@ def scan_conversation_transcript_context(conversation_id: str, *, fast_only: boo
     if len(_TRANSCRIPT_SCAN_CACHE) > 64:
         _TRANSCRIPT_SCAN_CACHE.clear()
     _TRANSCRIPT_SCAN_CACHE[cache_key] = result
+    put_disk_transcript_cache(
+        disk_key,
+        {
+            "tasks": [str(p) for p in tasks_list],
+            "proj_roots": [str(p) for p in proj_roots],
+            "has_co_pi": has_co_pi,
+            "co_pi_excerpt": co_pi_excerpt,
+            "is_plugin_dev": is_plugin_dev,
+            "max_log_mtime": max(main_mtime, max_tlog_mtime),
+        },
+    )
     return result
+
+
+def _load_valid_registry_entries() -> list[tuple[Path, list[str]]]:
+    """按 mtime/size 缓存读取 task_registry.json，避免候选会话循环内重复读盘与 resolve。"""
+    reg_p = get_panel_registry_path()
+    if not reg_p.is_file():
+        return []
+    try:
+        st = reg_p.stat()
+        ck = (str(reg_p), st.st_mtime, st.st_size)
+    except Exception:
+        return []
+    if _REGISTRY_CACHE.get("key") == ck:
+        return list(_REGISTRY_CACHE["entries"])
+    entries: list[tuple[Path, list[str]]] = []
+    try:
+        raw = json.loads(read_text_utf8(reg_p, lossy=True))
+        for item in (raw.get("tasks") or []):
+            if not isinstance(item, dict) or not item.get("path"):
+                continue
+            cand = Path(str(item["path"]))
+            if not is_task_dir(cand):
+                continue
+            rp = Path(os.path.abspath(str(cand)))
+            w = load_watch_state(rp)
+            watch_cids = [
+                str(wc).strip()
+                for wc in [w.get("conversation_id"), *(w.get("conversation_ids") or [])]
+                if str(wc or "").strip()
+            ]
+            reg_cids = [str(x).strip() for x in (item.get("conversation_ids") or []) if str(x).strip()]
+            all_cids = list(dict.fromkeys([*watch_cids, *reg_cids]))
+            entries.append((rp, all_cids))
+    except Exception:
+        entries = []
+    _REGISTRY_CACHE["key"] = ck
+    _REGISTRY_CACHE["entries"] = entries
+    return entries
 
 
 def _task_mtime(td: Path) -> float:
@@ -499,32 +621,12 @@ def discover_session_tasks(
                 _scan_project_stage_tasks(hp_r, seen, cands)
 
     if not is_plugin_dev:
-        reg_p = get_panel_registry_path()
-        if reg_p.is_file():
-            try:
-                raw = json.loads(read_text_utf8(reg_p, lossy=True))
-                for item in (raw.get("tasks") or []):
-                    if not isinstance(item, dict) or not item.get("path"):
-                        continue
-                    cand = Path(str(item["path"]))
-                    if not is_task_dir(cand):
-                        continue
-                    rp = cand.resolve()
-                    w = load_watch_state(rp)
-                    watch_cids = [
-                        str(wc).strip()
-                        for wc in [w.get("conversation_id"), *(w.get("conversation_ids") or [])]
-                        if str(wc or "").strip()
-                    ]
-                    reg_cids = [str(x).strip() for x in (item.get("conversation_ids") or []) if str(x).strip()]
-                    all_cids = list(dict.fromkeys([*watch_cids, *reg_cids]))
-                    if conversation_id:
-                        if conversation_id in all_cids:
-                            _collect(rp, is_bound=True)
-                    elif not hint_task_dir and os.environ.get("LRW_BIO_TASK_REGISTRY"):
-                        _collect(rp, is_bound=True)
-            except Exception:
-                pass
+        for rp, all_cids in _load_valid_registry_entries():
+            if conversation_id:
+                if conversation_id in all_cids:
+                    _collect(rp, is_bound=True)
+            elif not hint_task_dir and os.environ.get("LRW_BIO_TASK_REGISTRY"):
+                _collect(rp, is_bound=True)
 
     for td in tr_tasks:
         _collect(td, is_bound=False)

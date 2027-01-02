@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,8 @@ from .core import (
     read_text_utf8,
 )
 from .panel_agent_outputs import build_agent_outputs_map
-from .panel_extract import build_final_code_view
+from .panel_code_digest import build_final_code_view_cached as build_final_code_view
+from .panel_disk_cache import flush_panel_disk_cache
 from .panel_session import (
     ACTIVE_RUN_PHASES as ACTIVE_BUCKET_PHASES,
     discover_session_tasks as _discover_session_tasks_full,
@@ -84,7 +86,7 @@ _FIGURES_CACHE: dict[tuple[str, int, float], list[dict[str, Any]]] = {}
 
 
 def file_uri(p: Path) -> str:
-    return p.resolve().as_uri()
+    return Path(os.path.abspath(str(p))).as_uri()
 
 
 def classify_task_status_bucket(phase: str, daemon_alive: bool, handle_id: str) -> tuple[str, str, int]:
@@ -615,6 +617,7 @@ def build_panel_snapshot(
         },
     }
 
+    flush_panel_disk_cache()
     return {
         "generated_at": now_iso(),
         "conversation_id": eff_cid,

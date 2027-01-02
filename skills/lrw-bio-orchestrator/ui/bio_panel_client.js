@@ -2036,7 +2036,9 @@ setInterval(async () => {
   } catch (_e) {}
 }, 4000);
 
+let hostToolFlowSeen = false;
 app.addEventListener("toolinput", (params) => {
+  hostToolFlowSeen = true;
   const argCid = params?.arguments?.conversation_id;
   if (argCid) {
     state.conversationId = String(argCid);
@@ -2046,6 +2048,7 @@ app.addEventListener("toolinput", (params) => {
   }
 });
 app.addEventListener("toolresult", (result) => {
+  hostToolFlowSeen = true;
   if (result?.structuredContent) applySnapshot(result.structuredContent, false, false);
 });
 app.addEventListener("hostcontextchanged", (ctx) => {
@@ -2062,14 +2065,14 @@ app.addEventListener("hostcontextchanged", (ctx) => {
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     extractHostContextHints(ctx);
-    // 仅在宿主未通过 toolresult 推送初始快照时兜底拉取一次，避免重复并发请求拖慢启动
+    // 仅在宿主完全未下发 toolinput/toolresult 时兜底拉取一次，绝不在 open_bio_panel 执行途中并发重发
     setTimeout(async () => {
-      if (!state.initialLoaded && app.getHostCapabilities()?.serverTools) {
+      if (!state.initialLoaded && !hostToolFlowSeen && app.getHostCapabilities()?.serverTools) {
         try {
           await callAppTool("panel_list_tasks", {});
         } catch (_e) {}
       }
-    }, 650);
+    }, 1500);
   } catch (err) {
     state.error = `连接宿主失败: ${err?.message || err}`;
     render(false);
