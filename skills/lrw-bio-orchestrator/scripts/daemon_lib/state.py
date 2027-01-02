@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -46,6 +47,38 @@ ALERT_PHASES = {
 }
 
 
+def get_panel_registry_path() -> Path:
+    custom = os.environ.get("LRW_BIO_TASK_REGISTRY")
+    if custom:
+        return Path(custom).expanduser().resolve()
+    return (Path.home() / ".lrw-bio-orchestrator" / "task_registry.json").resolve()
+
+
+def register_task_for_panel(task_dir: Path) -> None:
+    """将真实任务目录自动登记到本机面板注册表（跳过系统临时目录中的单测沙箱，零 Token 供侧边栏面板秒级发现）。"""
+    try:
+        resolved = task_dir.resolve()
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        if not os.environ.get("LRW_BIO_TASK_REGISTRY") and (resolved == tmp_root or tmp_root in resolved.parents):
+            return
+        reg_path = get_panel_registry_path()
+        reg_path.parent.mkdir(parents=True, exist_ok=True)
+        entries: list[dict[str, str]] = []
+        if reg_path.is_file():
+            raw = json.loads(read_text_utf8(reg_path, lossy=True))
+            if isinstance(raw, dict) and isinstance(raw.get("tasks"), list):
+                entries = [x for x in raw["tasks"] if isinstance(x, dict) and x.get("path")]
+        norm_p = str(resolved)
+        entries = [x for x in entries if str(x.get("path")) != norm_p]
+        entries.insert(0, {"path": norm_p, "name": resolved.name, "updated_at": now_iso()})
+        entries = entries[:60]
+        tmp_f = reg_path.with_name(f"task_registry.{os.getpid()}.tmp")
+        write_text_utf8_lf(tmp_f, json.dumps({"tasks": entries}, ensure_ascii=False, indent=2) + "\n")
+        tmp_f.replace(reg_path)
+    except Exception:
+        pass
+
+
 def save_watch_state(task_dir: Path, state: dict[str, Any]) -> None:
     state_dir = task_dir / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -65,6 +98,7 @@ def save_watch_state(task_dir: Path, state: dict[str, Any]) -> None:
         tmp.unlink(missing_ok=True)
         raise
     new_phase = str(state.get("phase") or "")
+    register_task_for_panel(task_dir)
     if new_phase and new_phase != prev_phase:
         tag = "异常" if new_phase in ALERT_PHASES else "摘要"
         print(

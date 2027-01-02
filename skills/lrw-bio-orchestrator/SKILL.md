@@ -22,8 +22,8 @@ description: >-
 - **每个子代理主动发摘要**：凡是作为对话内 subagent 运行且持有 `send_message` 工具的角色，在对外沟通、传递信息或阶段交接时，都要给主对话发 1～3 行简短摘要（正常：`[摘要] <角色> → <下一步>: <关键状态>`；异常/质疑/阻断/失败：`[异常] <角色>: <问题与证据>`）。
 - **主界面只处理异常**：收到正常 `[摘要]` **无需处理**（不调用额外工具、不做二次核验、不复述展开，继续被动等待即可）；**只有返回 `[异常]`**（或 `STATUS: DEBATE`、`NEED_ENV_PROBE`、`RETRY_CODE`、`ESCALATE_*`、非零报错、数据异常）时才介入处理。
 - **禁定时轮询**：严禁循环 `sleep`、反复调用 `status` / `manage_task`，也**不要用 `schedule` 设置 1 小时或其他定时查询**；后台 `daemon_runner.py` 持续零 Token 监控，主界面只被动等待完成回执或子代理 `[摘要]` / `[异常]`。
-- **长间隔 / 缓存过期省额度规则（优先用 `@旧会话` 轻载衔接，结果总结走 `brief`）**：
-  - Prompt 缓存约 **1 小时**后失效；远程任务长跑期间**切勿在已膨胀（>100k）的主对话或 `/btw` 里追问进展/结果**——若想随时看人话版 Agent 阶段结果总结，直接运行 `python -u daemon_runner.py brief <任务目录> [--workspace <工作区名>]`（独立轻量单轮 `Helium Low`，仅耗 ~3k tokens，读取 `PROJECT_MAP.md`、已产出结果表与实时日志给出实质发现摘要）；纯看归档也可直接打开 `<任务目录>/README.md` 或 `<项目根目录>/PROJECT_MAP.md`。
+- **长间隔 / 缓存过期省额度规则（优先用 `LRW Bio` 侧边栏面板或 `@旧会话` 轻载衔接）**：
+  - Prompt 缓存约 **1 小时**后失效；远程任务长跑期间**切勿在已膨胀（>100k）的主对话或 `/btw` 里追问进展/结果**——推荐直接在右侧边栏 `+` 菜单或左侧全局栏点开 **`LRW Bio` 面板**（零上下文占用的 MCP App：一键点「生成结果总结」由 `Helium Low` ~3k tokens 汇总实质发现，也可直接在面板内看 10 分钟倒计时并点「确认方案并执行 / 打回修改」），或在终端运行 `python -u daemon_runner.py brief <任务目录>`。
   - 间隔超过约 1 小时后需要推进下一阶段、复盘或继续讨论时，**直接新开一个干净对话**，用 `@[conversation:"旧会话标题或ID"]` 挂载背景，并明确指向 `PROJECT_MAP.md`、上一阶段 `README.md` 或当前 `01_spec.md`（优先读磁盘归档文档，**禁止通读整个 `transcript.jsonl`**），开局只需约 20k 上下文即可无缝衔接，避免冷读整包旧历史。
   - 守护脚本内部对 `engineer` / `code_reviewer` / `architect` 的 CLI 续聊会话也内置约 **55 分钟**热缓存窗口与单会话 **6 轮**防雪球上限（可通过 `AGY_SESSION_CACHE_TTL_SEC` / `AGY_SESSION_MAX_TURNS` 调整）：窗口内同底座跨档位直接复用热会话（如 `engineer` 探路用 `Helium Medium` → 写码切 `Helium XHigh` 共享同一热会话）；超窗或超轮自动新开轻量会话并附 `@[conversation:<cid>]` 按需引用。
 

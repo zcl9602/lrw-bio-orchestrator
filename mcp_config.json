@@ -3,6 +3,13 @@
     "lrw-bio-orchestrator_lrworkspace": {
       "command": "lrworkspace-mcp",
       "args": []
+    },
+    "bio_panel": {
+      "command": "python",
+      "args": [
+        "${PLUGIN_ROOT}/skills/lrw-bio-orchestrator/scripts/bio_panel_mcp.py",
+        "--data-dir=${PLUGIN_DATA}"
+      ]
     }
   }
 }

@@ -253,6 +253,15 @@ def main() -> None:
     else:
         _install_from_release(bin_dir, version=args.version)
 
+    # Ensure `python` command is resolvable on minimal Linux distros where only `python3` is installed (for bio_panel MCP server)
+    if os.name != "nt" and shutil.which("python") is None and shutil.which("python3") is not None:
+        py_shim = bin_dir / "python"
+        if not os.path.lexists(py_shim):
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            py_shim.write_text('#!/usr/bin/env sh\nexec python3 "$@"\n', encoding="utf-8")
+            py_shim.chmod(0o755)
+            print(f"[installed] {py_shim} (exec python3 shim)")
+
     path_entries = [os.path.normcase(os.path.normpath(x)) for x in os.environ.get("PATH", "").split(os.pathsep) if x]
     if os.path.normcase(os.path.normpath(str(bin_dir))) not in path_entries:
         print(f"\n[note] Add {bin_dir} to your PATH so Antigravity can launch `lrworkspace-mcp`.")

@@ -55,6 +55,7 @@ from .state import (
     parse_spec_header,
     print_plugin_feedback_reminder,
     record_plugin_feedback_if_flagged,
+    register_task_for_panel,
     resolve_server_doc_path,
     save_watch_state,
     terminate_local_pid,
@@ -377,6 +378,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     if task_dir is not None:
         (task_dir / "scripts").mkdir(parents=True, exist_ok=True)
         (task_dir / "state").mkdir(parents=True, exist_ok=True)
+        register_task_for_panel(task_dir)
 
     raw_backend = str(getattr(args, "backend", "auto") or "auto").lower()
     ws_target = getattr(args, "workspace", None)

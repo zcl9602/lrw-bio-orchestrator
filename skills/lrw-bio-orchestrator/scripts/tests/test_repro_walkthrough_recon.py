@@ -16,6 +16,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import daemon_runner  # noqa: E402
+import bio_panel_mcp  # noqa: E402
 from daemon_lib import (  # noqa: E402
     backends,
     core,
@@ -393,6 +394,73 @@ class TestEngineerReconAndLowCostBrief(unittest.TestCase):
             self.assertEqual(seen_calls[1]["role"], "result_briefer")
             self.assertEqual(seen_calls[1]["thinking"], "low")
             self.assertTrue((tdir / "state" / "latest_brief.md").is_file())
+
+
+class TestBioPanelMcpApp(unittest.TestCase):
+    def test_mcp_app_manifest_visibility_html_resource_and_app_actions(self) -> None:
+        tools = bio_panel_mcp.get_mcp_tools_manifest()
+        by_name = {t["name"]: t for t in tools}
+        self.assertIn("open_bio_panel", by_name)
+        entry_meta = by_name["open_bio_panel"]["_meta"]
+        self.assertEqual(entry_meta["ui"]["resourceUri"], "ui://lrw-bio/panel.html")
+        ep_types = {ep["type"] for ep in entry_meta["com.google.antigravity/ui"]["entrypoints"]}
+        self.assertEqual(ep_types, {"aux_pane", "global"})
+
+        # All 5 interactive action tools must be strictly app-only (0 model context tokens)
+        for app_tool in ("panel_list_tasks", "panel_get_task", "panel_run_brief", "panel_confirm_code", "panel_add_root"):
+            self.assertEqual(by_name[app_tool]["_meta"]["ui"]["visibility"], ["app"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            reg_file = root / "registry.json"
+            data_dir = root / "plugin_data"
+            proj_dir = root / "proj_demo"
+            task_dir = proj_dir / "01_stage"
+            (task_dir / "scripts").mkdir(parents=True)
+            (task_dir / "state").mkdir(parents=True)
+            (proj_dir / "PROJECT_MAP.md").write_text("# 项目全局地图\n- 核心结论 A\n", encoding="utf-8")
+            (task_dir / "01_spec.md").write_text("- BACKEND: local\n## 1. Goal\n", encoding="utf-8")
+            (task_dir / "scripts" / "run.py").write_text("print('hi')\n", encoding="utf-8")
+            (task_dir / walkthrough.WALKTHROUGH_FILENAME).write_text(
+                f"# Walkthrough\n\n> {walkthrough.WALKTHROUGH_WAIT_NOTICE}\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict("os.environ", {"LRW_BIO_TASK_REGISTRY": str(reg_file)}, clear=False):
+                state.save_watch_state(task_dir, {
+                    "phase": "WAITING_CODE_CONFIRM",
+                    "attempt": 1,
+                    "pending_confirm_since": core.now_iso(),
+                    "target": {"backend": "local", "workspace": "local"},
+                })
+                srv = bio_panel_mcp.BioPanelMcpServer(data_dir=data_dir)
+                html_text = srv._load_html()
+                self.assertIn("<!doctype html>", html_text.lower())
+                self.assertLess(len(html_text.encode("utf-8")), 10 * 1024 * 1024)
+
+                # Entrypoint called with empty {} auto-discovers registered task & countdown
+                res_open = srv.dispatch_tool_call("open_bio_panel", {})
+                self.assertFalse(res_open.get("isError", False))
+                snap = res_open["structuredContent"]
+                self.assertEqual(len(snap["tasks"]), 1)
+                self.assertEqual(snap["selected"]["name"], "01_stage")
+                self.assertTrue(snap["selected"]["waiting_confirm"])
+                self.assertIsNotNone(snap["selected"]["confirm_remaining_sec"])
+                self.assertIn("核心结论 A", snap["selected"]["project_map_text"])
+
+                # Simulate live daemon lock PID -> panel_confirm_code writes signal directly without spawning subprocess
+                (task_dir / "state" / "daemon.lock").write_text(
+                    json.dumps({"pid": os.getpid(), "acquired_at": core.now_iso()}),
+                    encoding="utf-8",
+                )
+                res_conf = srv.dispatch_tool_call(
+                    "panel_confirm_code",
+                    {"task_dir": str(task_dir), "action": "approve"},
+                )
+                self.assertFalse(res_conf.get("isError", False))
+                sig_p = task_dir / "state" / walkthrough.CONFIRM_RESPONSE_FILENAME
+                self.assertTrue(sig_p.is_file())
+                self.assertEqual(json.loads(sig_p.read_text(encoding="utf-8"))["action"], "approve")
 
 
 if __name__ == "__main__":
