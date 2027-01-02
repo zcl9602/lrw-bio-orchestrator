@@ -47,6 +47,17 @@ class TestPanelSessionAndAgentOutputs(unittest.TestCase):
         self.assertIn('data-agent-pane="model"', client_js)
         self.assertIn('data-agent-pane="output"', client_js)
 
+        # 4. Distinct 2-3 char role output labels, default output pane on click, and interactive status filter pills
+        for lbl in ("蓝图", "评议", "代码", "核验", "简报", "归档", "图稿"):
+            self.assertIn(lbl, client_js)
+            self.assertIn(lbl, bundled_html)
+        self.assertIn('agentPaneMode: "output"', client_js)
+        self.assertIn('data-map-filter="running"', client_js)
+        self.assertIn('data-map-filter="not_started"', client_js)
+        self.assertIn('data-map-filter="completed"', client_js)
+        self.assertIn('data-map-filter="error"', client_js)
+        self.assertIn("kpi-pill-on", bundled_html)
+
     def test_verkko_array_command_semantic_scripts_no_smoke_and_inline_file_preview(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

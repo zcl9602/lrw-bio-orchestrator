@@ -40,7 +40,8 @@ let state = {
   pipeline: null,
   agentSystem: null,
   inspectedAgentKey: "architect",
-  agentPaneMode: "model", // "model" | "output"
+  agentPaneMode: "output", // "output" | "model" (default click shows role output)
+  mapFilter: "all", // "all" | "running" | "not_started" | "completed" | "error"
   editScope: "global", // "global" | "task"
   busyBrief: false,
   busyConfirm: false,
@@ -74,6 +75,20 @@ function getRemainingConfirmSec() {
   if (state.remainingSec === null) return null;
   const elapsed = Math.floor((Date.now() - state.countdownBaseMs) / 1000);
   return Math.max(0, state.remainingSec - elapsed);
+}
+
+const AGENT_OUTPUT_LABEL = {
+  architect: "蓝图",
+  co_pi: "评议",
+  engineer: "代码",
+  code_reviewer: "核验",
+  briefer: "简报",
+  result_auditor: "归档",
+  visual_designer: "图稿",
+};
+
+function getAgentOutputLabel(key) {
+  return AGENT_OUTPUT_LABEL[key] || "产出";
 }
 
 function bucketMeta(bucket) {
@@ -448,6 +463,7 @@ async function bindToCandidateSession(cid) {
   state.cidConfirmed = true;
   state.agentLockedCid = false;
   state.showProjectPicker = false;
+  state.mapFilter = "all";
   state.filePreview = null;
   state.notice = "";
   await persistSessionBinding(cid, false);
@@ -656,7 +672,8 @@ function renderArchitectureCanvas() {
       const isSubjRun = isSubjectActiveRunning(n.key);
       const acc = accentColor[n.key] || "#4F46E5";
       const modelTxt = `${a.badge}${isCustom ? " ★" : ""}`;
-      const outTxt = ao.has_output ? "产出 ✓" : "产出";
+      const baseOutLbl = getAgentOutputLabel(n.key);
+      const outTxt = ao.has_output ? `${baseOutLbl} ✓` : baseOutLbl;
 
       return `
         <g class="arch-node ${isSel ? "arch-sel" : ""}" data-agent-node="${esc(n.key)}">
@@ -671,7 +688,7 @@ function renderArchitectureCanvas() {
             <text x="${n.x + 116}" y="${n.y + 63.5}" text-anchor="middle" class="arch-badge ${isModelSel ? "arch-badge-active" : ""}">${esc(modelTxt)}</text>
           </g>
 
-          <g class="arch-btn-grp" data-agent-btn="${esc(n.key)}" data-agent-pane="output" tabindex="0" role="button" aria-label="${esc(a.cn_name)} 查看产出">
+          <g class="arch-btn-grp" data-agent-btn="${esc(n.key)}" data-agent-pane="output" tabindex="0" role="button" aria-label="${esc(a.cn_name)} 查看${esc(baseOutLbl)}">
             <rect x="${n.x + 175}" y="${n.y + 47}" width="55" height="25" rx="6.5" class="arch-pill ${ao.has_output ? "arch-pill-ready" : ""} ${isOutSel ? "arch-pill-active" : ""}" />
             <text x="${n.x + 202.5}" y="${n.y + 63.5}" text-anchor="middle" class="arch-badge-out ${ao.has_output ? "arch-badge-out-ready" : ""} ${isOutSel ? "arch-badge-active" : ""}">${esc(outTxt)}</text>
           </g>
@@ -695,7 +712,7 @@ function renderArchitectureCanvas() {
   return `
     <div class="topo-wrap">
       <div class="topo-bar">
-        <span class="muted-xs">点选角色「模型」调整底座与思考强度，或点选「产出」查看其生成的规格书、命令与审核意见</span>
+        <span class="muted-xs">点击任意角色直接查看其蓝图、评议、代码或图稿；点击左侧模型胶囊调整底座与思考强度</span>
         ${
           (state.agentSystem?.roster || []).some((a) => a.override_scope !== "default")
             ? `<button type="button" id="btn-reset-all-agents" class="btn-xs">恢复推荐默认</button>`
@@ -954,8 +971,8 @@ function renderAgentInspector(agent) {
           <div class="muted-xs">当前模型: <code>${esc(agent.resolved_cli_model)}</code></div>
         </div>
         <div class="seg-group">
+          <button type="button" class="seg-btn ${state.agentPaneMode === "output" ? "seg-on" : ""}" data-set-agent-pane="output">${esc(getAgentOutputLabel(agent.key))}${ao.has_output ? " ✓" : ""}</button>
           <button type="button" class="seg-btn ${state.agentPaneMode === "model" ? "seg-on" : ""}" data-set-agent-pane="model">模型控制</button>
-          <button type="button" class="seg-btn ${state.agentPaneMode === "output" ? "seg-on" : ""}" data-set-agent-pane="output">角色产出${ao.has_output ? " ✓" : ""}</button>
         </div>
       </div>
       ${state.agentPaneMode === "model" ? modelBody : renderAgentOutputPane(agent)}
@@ -989,11 +1006,16 @@ function renderMasterDetailMapTab() {
       </div>
       <div class="master-title">${esc(ov.project_name || "当前会话分析课题")}</div>
       ${ov.scientific_goal ? `<p class="master-goal">${formatInlineMd(ov.scientific_goal)}</p>` : ""}
-      <div class="kpi-row">
-        <span class="kpi-pill kpi-run">正在运行 <strong>${counts.running}</strong></span>
-        <span class="kpi-pill">未启动 <strong>${counts.not_started}</strong></span>
-        <span class="kpi-pill kpi-ok">已完成 <strong>${counts.completed}</strong></span>
-        <span class="kpi-pill ${counts.error ? "kpi-err" : ""}">错误 <strong>${counts.error}</strong></span>
+      <div class="kpi-row" role="group" aria-label="按任务状态筛选">
+        <button type="button" class="kpi-pill kpi-run ${state.mapFilter === "running" ? "kpi-pill-on" : ""}" data-map-filter="running" aria-pressed="${state.mapFilter === "running"}">正在运行 <strong>${counts.running}</strong></button>
+        <button type="button" class="kpi-pill kpi-idle ${state.mapFilter === "not_started" ? "kpi-pill-on" : ""}" data-map-filter="not_started" aria-pressed="${state.mapFilter === "not_started"}">未启动 <strong>${counts.not_started}</strong></button>
+        <button type="button" class="kpi-pill kpi-ok ${state.mapFilter === "completed" ? "kpi-pill-on" : ""}" data-map-filter="completed" aria-pressed="${state.mapFilter === "completed"}">已完成 <strong>${counts.completed}</strong></button>
+        <button type="button" class="kpi-pill ${counts.error || state.mapFilter === "error" ? "kpi-err" : ""} ${state.mapFilter === "error" ? "kpi-pill-on" : ""}" data-map-filter="error" aria-pressed="${state.mapFilter === "error"}">错误 <strong>${counts.error}</strong></button>
+        ${
+          state.mapFilter !== "all"
+            ? `<button type="button" class="kpi-pill kpi-reset" data-map-filter="all">全部 ${state.tasks.length} ✕</button>`
+            : ""
+        }
       </div>
       ${
         ov.project_map_text
@@ -1021,57 +1043,76 @@ function renderMasterDetailMapTab() {
     </section>
   `;
 
-  const subCards = state.tasks
-    .map((t) => {
-      const bmeta = bucketMeta(t.bucket);
-      const isExpanded = state.expandedTaskDir === t.task_dir || state.tasks.length === 1;
-      const isCurrent = state.viewScope === "task" && state.selected?.task_dir === t.task_dir;
-      const envTag = t.backend === "lrw" ? `服务器 · ${t.workspace}` : t.backend === "local" ? "本地执行" : "待定环境";
-      return `
-        <article class="card subtask-card ${isCurrent ? "subtask-active" : ""}">
-          <div class="subtask-main" data-toggle-task="${esc(t.task_dir)}" role="button" tabindex="0">
-            <div class="subtask-top">
-              <div class="subtask-left">
-                <span class="stage-tag stage-${esc(t.bucket)}">${esc(t.stage_tag)}</span>
-                <span class="subtask-name">${esc(t.name)}</span>
+  const filteredTasks =
+    state.mapFilter === "all"
+      ? state.tasks
+      : state.tasks.filter((t) => t.bucket === state.mapFilter);
+
+  const subCards = filteredTasks.length
+    ? filteredTasks
+        .map((t) => {
+          const bmeta = bucketMeta(t.bucket);
+          const isExpanded = state.expandedTaskDir === t.task_dir || filteredTasks.length === 1;
+          const isCurrent = state.viewScope === "task" && state.selected?.task_dir === t.task_dir;
+          const envTag = t.backend === "lrw" ? `服务器 · ${t.workspace}` : t.backend === "local" ? "本地执行" : "待定环境";
+          return `
+            <article class="card subtask-card ${isCurrent ? "subtask-active" : ""}">
+              <div class="subtask-main" data-toggle-task="${esc(t.task_dir)}" role="button" tabindex="0">
+                <div class="subtask-top">
+                  <div class="subtask-left">
+                    <span class="stage-tag stage-${esc(t.bucket)}">${esc(t.stage_tag)}</span>
+                    <span class="subtask-name">${esc(t.name)}</span>
+                  </div>
+                  <span class="status-chip tone-${esc(bmeta.tone)}">${uiIcon(bmeta.icon, 13)} ${esc(bmeta.label)}</span>
+                </div>
+                <p class="subtask-sum">${formatInlineMd(t.summary)}</p>
+                <div class="subtask-meta">
+                  <span class="meta-pill">${esc(envTag)}</span>
+                  <span class="meta-pill ${t.co_pi_done ? "meta-ok" : ""}">Co-PI ${t.co_pi_done ? "✓" : "待进行"}</span>
+                  ${t.bucket === "error" ? `<span class="meta-pill meta-err">原因: ${esc(t.phase)}</span>` : ""}
+                  ${t.present_html_count > 0 ? `<span class="meta-pill meta-pink">HTML 汇报 ×${t.present_html_count}</span>` : ""}
+                </div>
               </div>
-              <span class="status-chip tone-${esc(bmeta.tone)}">${uiIcon(bmeta.icon, 13)} ${esc(bmeta.label)}</span>
-            </div>
-            <p class="subtask-sum">${formatInlineMd(t.summary)}</p>
-            <div class="subtask-meta">
-              <span class="meta-pill">${esc(envTag)}</span>
-              <span class="meta-pill ${t.co_pi_done ? "meta-ok" : ""}">Co-PI ${t.co_pi_done ? "✓" : "待进行"}</span>
-              ${t.bucket === "error" ? `<span class="meta-pill meta-err">原因: ${esc(t.phase)}</span>` : ""}
-              ${t.present_html_count > 0 ? `<span class="meta-pill meta-pink">HTML 汇报 ×${t.present_html_count}</span>` : ""}
-            </div>
-          </div>
-          ${
-            isExpanded
-              ? `
-            <div class="subtask-actions">
-              <button type="button" class="act-option" data-task-jump="${esc(t.task_dir)}" data-target-tab="code">
-                ${uiIcon("code", 14)} <span>代码查看</span>
-              </button>
-              <button type="button" class="act-option ${t.bucket === "running" ? "act-option-run" : ""}" data-task-jump="${esc(t.task_dir)}" data-target-tab="status">
-                ${uiIcon("status", 14)} <span>任务状态</span>
-              </button>
-              <button type="button" class="act-option ${t.has_results ? "act-option-ok" : ""}" data-task-jump="${esc(t.task_dir)}" data-target-tab="result">
-                ${uiIcon("result", 14)} <span>结果查看</span>
-              </button>
-            </div>
-          `
-              : ""
-          }
-        </article>
-      `;
-    })
-    .join("");
+              ${
+                isExpanded
+                  ? `
+                <div class="subtask-actions">
+                  <button type="button" class="act-option" data-task-jump="${esc(t.task_dir)}" data-target-tab="code">
+                    ${uiIcon("code", 14)} <span>代码查看</span>
+                  </button>
+                  <button type="button" class="act-option ${t.bucket === "running" ? "act-option-run" : ""}" data-task-jump="${esc(t.task_dir)}" data-target-tab="status">
+                    ${uiIcon("status", 14)} <span>任务状态</span>
+                  </button>
+                  <button type="button" class="act-option ${t.has_results ? "act-option-ok" : ""}" data-task-jump="${esc(t.task_dir)}" data-target-tab="result">
+                    ${uiIcon("result", 14)} <span>结果查看</span>
+                  </button>
+                </div>
+              `
+                  : ""
+              }
+            </article>
+          `;
+        })
+        .join("")
+    : `
+      <section class="card empty-card">
+        <div class="muted">当前没有「${esc(bucketMeta(state.mapFilter).label)}」状态的任务。</div>
+        <div style="margin-top:8px;">
+          <button type="button" class="btn-xs" data-map-filter="all">显示全部任务 (${state.tasks.length})</button>
+        </div>
+      </section>
+    `;
+
+  const sublistHint =
+    state.mapFilter === "all"
+      ? "同项目分项任务（点击上方状态标签可筛选，按 正在运行 → 未启动 → 已完成 → 错误 排序）"
+      : `筛选：${bucketMeta(state.mapFilter).label}（显示 ${filteredTasks.length} / ${state.tasks.length} 项，再次点击状态标签恢复全部）`;
 
   return `
     ${renderInlineFilePreviewCard()}
     ${masterCard}
     <div class="sublist-header">
-      <span class="muted-xs">同项目分项任务（按 正在运行 → 未启动 → 已完成 → 错误 排序，点击展开查看项）</span>
+      <span class="muted-xs">${esc(sublistHint)}</span>
     </div>
     <div class="sublist-grid">${subCards}</div>
   `;
@@ -1787,6 +1828,15 @@ function bindEvents() {
       state.userPickedAgent = true;
       if (state.inspectedAgentKey !== k) state.filePreview = null;
       state.inspectedAgentKey = k;
+      state.agentPaneMode = "output";
+      render(true);
+    };
+  });
+
+  document.querySelectorAll("[data-map-filter]").forEach((btn) => {
+    btn.onclick = () => {
+      const f = btn.getAttribute("data-map-filter") || "all";
+      state.mapFilter = f === "all" || state.mapFilter === f ? "all" : f;
       render(true);
     };
   });
