@@ -6,6 +6,7 @@ LRW Bio Orchestrator 会话内聚零上下文侧边栏 MCP App 服务端（SEP-1
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -13,7 +14,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -70,6 +71,7 @@ def handle_run_brief(
     *,
     conversation_id: str = "",
     scope: str = "task",
+    manual_switch_able: bool = False,
 ) -> dict[str, Any]:
     allow_login = _has_gui_session()
     if scope == "overview":
@@ -87,16 +89,19 @@ def handle_run_brief(
         eff_root = proj_root or targets[0].parent
         from daemon_lib.panel_extract import run_overview_multi_task_brief
 
-        run_overview_multi_task_brief(
-            running_tasks=targets,
-            proj_root=eff_root,
-            question=question,
-            allow_login=allow_login,
-        )
+        with contextlib.redirect_stdout(sys.stderr):
+            run_overview_multi_task_brief(
+                running_tasks=targets,
+                proj_root=eff_root,
+                question=question,
+                allow_login=allow_login,
+            )
+        invalidate_panel_snapshot_cache()
         return build_panel_snapshot(
             data_dir=data_dir,
             selected_task_dir=task_dir_str or str(targets[0]),
             conversation_id=conversation_id or None,
+            manual_switch_able=manual_switch_able,
         )
 
     td = Path(task_dir_str).expanduser().resolve()
@@ -123,10 +128,12 @@ def handle_run_brief(
     if res.returncode != 0:
         err_msg = (res.stderr or res.stdout or f"exit={res.returncode}").strip()[-1200:]
         raise RuntimeError(f"生成状态总结失败: {err_msg}")
+    invalidate_panel_snapshot_cache()
     return build_panel_snapshot(
         data_dir=data_dir,
         selected_task_dir=str(td),
         conversation_id=conversation_id or None,
+        manual_switch_able=manual_switch_able,
     )
 
 
@@ -136,6 +143,8 @@ def handle_confirm_code(
     message: str,
     data_dir: Path | None,
     conversation_id: str = "",
+    *,
+    manual_switch_able: bool = False,
 ) -> dict[str, Any]:
     td = Path(task_dir_str).expanduser().resolve()
     if not td.is_dir():
@@ -150,7 +159,8 @@ def handle_confirm_code(
     comb_sha, _ = calc_scripts_sha256(td / "scripts")
     alive = is_task_daemon_alive(td)
     if alive and act in ("approve", "revise"):
-        write_confirm_response_signal(td, action=act, message=message.strip(), target_sha256=comb_sha or "*")
+        with contextlib.redirect_stdout(sys.stderr):
+            write_confirm_response_signal(td, action=act, message=message.strip(), target_sha256=comb_sha or "*")
         mode_note = "已向运行中的守护进程发送即时信号（1 秒内自动接续执行）"
     else:
         log_p = td / "state" / "panel_resume.log"
@@ -183,10 +193,12 @@ def handle_confirm_code(
             fh.close()
         mode_note = f"已在后台自动启动续跑进程 (PID={proc.pid}，日志见 state/panel_resume.log)"
 
+    invalidate_panel_snapshot_cache()
     snap = build_panel_snapshot(
         data_dir=data_dir,
         selected_task_dir=str(td),
         conversation_id=conversation_id or None,
+        manual_switch_able=manual_switch_able,
     )
     snap["notice"] = mode_note
     return snap
@@ -196,6 +208,8 @@ def handle_set_agent_model(
     args: dict[str, Any],
     data_dir: Path | None,
     conversation_id: str = "",
+    *,
+    manual_switch_able: bool = False,
 ) -> dict[str, Any]:
     agent_key = str(args.get("agent_key") or "").strip()
     scope = str(args.get("scope") or "global").strip().lower()
@@ -224,10 +238,12 @@ def handle_set_agent_model(
             else f"已更新 {agent_key} ({scope_cn}) → {args.get('model')} · {args.get('thinking')}（下一轮调用自动热生效）"
         )
 
+    invalidate_panel_snapshot_cache()
     snap = build_panel_snapshot(
         data_dir=data_dir,
         selected_task_dir=td_raw or None,
         conversation_id=conversation_id or None,
+        manual_switch_able=manual_switch_able,
     )
     snap["notice"] = note
     return snap
@@ -279,6 +295,8 @@ def handle_open_html_report(
     task_dir_str: str,
     data_dir: Path | None,
     conversation_id: str = "",
+    *,
+    manual_switch_able: bool = False,
 ) -> dict[str, Any]:
     hp = Path(html_path_str).expanduser().resolve()
     if not hp.is_file() or hp.suffix.lower() != ".html":
@@ -287,6 +305,7 @@ def handle_open_html_report(
         data_dir=data_dir,
         selected_task_dir=task_dir_str or None,
         conversation_id=conversation_id or None,
+        manual_switch_able=manual_switch_able,
     )
     allowed_paths: set[str] = {
         str(Path(item["path"]).resolve())
@@ -465,11 +484,17 @@ def get_mcp_tools_manifest() -> list[dict[str, Any]]:
 
 
 class BioPanelMcpServer:
-    """轻量线程安全 Stdio MCP Server。"""
+    """轻量线程安全 Stdio MCP Server（严格隔离 JSON-RPC 专用输出流，杜绝任何 print 污染协议管道）。"""
 
-    def __init__(self, data_dir: Path | None = None, html_path: Path | None = None):
+    def __init__(
+        self,
+        data_dir: Path | None = None,
+        html_path: Path | None = None,
+        rpc_out: TextIO | None = None,
+    ):
         self.data_dir = data_dir
         self.html_path = (html_path or Path(os.environ.get("LRW_BIO_PANEL_HTML", str(DEFAULT_HTML_PATH)))).resolve()
+        self._rpc_out: TextIO = rpc_out if rpc_out is not None else sys.stdout
         self._write_lock = threading.Lock()
         self._snap_lock = threading.RLock()
         self._first_call_seen = False
@@ -526,8 +551,8 @@ class BioPanelMcpServer:
     def _send(self, msg: dict[str, Any]) -> None:
         line = json.dumps(msg, ensure_ascii=False)
         with self._write_lock:
-            sys.stdout.write(line + "\n")
-            sys.stdout.flush()
+            self._rpc_out.write(line + "\n")
+            self._rpc_out.flush()
 
     def _reply_ok(self, req_id: Any, result: dict[str, Any]) -> None:
         self._send({"jsonrpc": "2.0", "id": req_id, "result": result})
@@ -613,30 +638,34 @@ class BioPanelMcpServer:
                 )
                 return {"content": [{"type": "text", "text": "已读取文件预览"}], "structuredContent": fprev}
             if name == "panel_run_brief":
-                invalidate_panel_snapshot_cache()
                 snap = handle_run_brief(
                     str(args.get("task_dir") or ""),
                     str(args.get("question") or ""),
                     self.data_dir,
                     conversation_id=cid,
                     scope=str(args.get("scope") or "task"),
+                    manual_switch_able=manual_sw,
                 )
                 self._record_hot_snap(snap)
                 return {"content": [{"type": "text", "text": "已刷新状态总结"}], "structuredContent": snap}
             if name == "panel_confirm_code":
-                invalidate_panel_snapshot_cache()
                 snap = handle_confirm_code(
                     str(args["task_dir"]),
                     str(args["action"]),
                     str(args.get("message") or ""),
                     self.data_dir,
                     conversation_id=cid if cid_confirmed else "",
+                    manual_switch_able=manual_sw,
                 )
                 self._record_hot_snap(snap)
                 return {"content": [{"type": "text", "text": snap.get("notice", "已提交确认结果")}], "structuredContent": snap}
             if name == "panel_set_agent_model":
-                invalidate_panel_snapshot_cache()
-                snap = handle_set_agent_model(args, self.data_dir, conversation_id=cid if cid_confirmed else "")
+                snap = handle_set_agent_model(
+                    args,
+                    self.data_dir,
+                    conversation_id=cid if cid_confirmed else "",
+                    manual_switch_able=manual_sw,
+                )
                 self._record_hot_snap(snap)
                 return {"content": [{"type": "text", "text": snap.get("notice", "已更新模型配置")}], "structuredContent": snap}
             if name == "panel_open_html_report":
@@ -645,6 +674,7 @@ class BioPanelMcpServer:
                     str(args.get("task_dir") or ""),
                     self.data_dir,
                     conversation_id=cid if cid_confirmed else "",
+                    manual_switch_able=manual_sw,
                 )
                 return {"content": [{"type": "text", "text": snap.get("notice", "已打开汇报文件")}], "structuredContent": snap}
             return {
@@ -744,18 +774,27 @@ class BioPanelMcpServer:
         self._reply_err(req_id, -32601, f"Method not found: {method}")
 
     def serve_forever(self) -> None:
-        for raw_line in sys.stdin:
-            line = raw_line.lstrip("\ufeff").strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except Exception:
-                continue
-            if isinstance(msg, dict):
-                self.handle_request(msg)
-        for w in list(self._workers):
-            w.join(timeout=10)
+        # 严格守护 stdio JSON-RPC 传输管道：将全局 sys.stdout 重定向至 sys.stderr，
+        # 仅允许 self._send() 向原始协议输出流 self._rpc_out 写入合法 JSON-RPC 行。
+        orig_stdout = sys.stdout
+        if self._rpc_out is orig_stdout:
+            sys.stdout = sys.stderr
+        try:
+            for raw_line in sys.stdin:
+                line = raw_line.lstrip("\ufeff").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(msg, dict):
+                    self.handle_request(msg)
+            for w in list(self._workers):
+                w.join(timeout=10)
+        finally:
+            if sys.stdout is sys.stderr:
+                sys.stdout = orig_stdout
 
 
 def main() -> None:

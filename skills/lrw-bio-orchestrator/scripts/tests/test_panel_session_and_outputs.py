@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -269,6 +270,126 @@ class TestPanelSessionAndAgentOutputs(unittest.TestCase):
                 self.assertTrue(tr_hit["has_co_pi"])
                 self.assertIsNotNone(cv_hit)
                 self.assertEqual(cv_hit["task_name"], "demo_stage")
+
+    def test_stdio_mcp_panel_run_brief_overview_and_task_never_pollute_stdout(self) -> None:
+        """回归测试：通过真实 stdio 管道调用 panel_run_brief (overview / task) 与 panel_confirm_code 时，
+        stdout 严禁混入 '[Agent 唤醒]' 等任何非 JSON-RPC 文本（此前触发 Go JSON 解码 invalid character 'A' 断连）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_file = root / "registry.json"
+            ag_cfg_file = root / "agents_cfg.json"
+            brain_dir = root / "brain"
+
+            proj = root / "proj_brief"
+            t1 = proj / "01_step_running"
+            (t1 / "scripts").mkdir(parents=True)
+            (t1 / "state").mkdir(parents=True)
+            core.write_text_utf8_lf(t1 / "01_spec.md", "# Spec\n- BACKEND: local\n测试实时状态刷新。\n")
+            core.write_text_utf8_lf(t1 / "scripts" / "run.py", "print('hello')\n")
+            core.write_text_utf8_lf(
+                t1 / "state" / "job_watch.json",
+                json.dumps({"phase": "RUNNING", "attempt": 1, "target": {"backend": "local"}}, ensure_ascii=False),
+            )
+            core.write_text_utf8_lf(t1 / "state" / "daemon.lock", json.dumps({"pid": os.getpid()}))
+
+            c_logs = brain_dir / "conv-brief" / ".system_generated" / "logs"
+            c_logs.mkdir(parents=True)
+            core.write_text_utf8_lf(
+                c_logs / "transcript.jsonl",
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "content": f"跑 {t1.as_posix()}"}) + "\n",
+            )
+
+            fake_agy = root / "fake_agy.py"
+            core.write_text_utf8_lf(
+                fake_agy,
+                "import sys\n"
+                "_ = sys.stdin.read()\n"
+                "sys.stdout.write('### 实时运行总结\\n- 当前节点运行正常，已生成阶段汇总表。\\n')\n"
+                "sys.stdout.flush()\n",
+            )
+
+            env = dict(os.environ)
+            env.update(
+                {
+                    "PYTHONUTF8": "1",
+                    "PYTHONIOENCODING": "utf-8",
+                    "LRW_BIO_TASK_REGISTRY": str(reg_file),
+                    "LRW_BIO_AGENT_CONFIG": str(ag_cfg_file),
+                    "LRW_BIO_BRAIN_DIR": str(brain_dir),
+                    "AGY_CMD_TEMPLATE": f'"{sys.executable}" "{fake_agy}"',
+                }
+            )
+
+            mcp_script = _SCRIPTS_DIR / "bio_panel_mcp.py"
+            requests = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "panel_run_brief",
+                        "arguments": {
+                            "conversation_id": "conv-brief",
+                            "scope": "overview",
+                            "task_dir": str(t1),
+                            "question": "有没有报错？",
+                        },
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "panel_run_brief",
+                        "arguments": {
+                            "conversation_id": "conv-brief",
+                            "scope": "task",
+                            "task_dir": str(t1),
+                            "question": "单任务进展",
+                        },
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "panel_confirm_code",
+                        "arguments": {
+                            "conversation_id": "conv-brief",
+                            "task_dir": str(t1),
+                            "action": "approve",
+                        },
+                    },
+                },
+            ]
+            stdin_payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in requests) + "\n"
+            proc = subprocess.run(
+                [sys.executable, "-u", str(mcp_script), "--data-dir", str(root / "pdata")],
+                input=stdin_payload,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
+            stdout_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            self.assertEqual(len(stdout_lines), 4, msg=f"Unexpected stdout lines:\n{proc.stdout}")
+
+            by_id: dict[int, dict] = {}
+            for ln in stdout_lines:
+                parsed = json.loads(ln)  # 每一行必须严格是合法 JSON-RPC 对象，绝无 '[Agent 唤醒]' 混入
+                self.assertEqual(parsed.get("jsonrpc"), "2.0")
+                by_id[int(parsed["id"])] = parsed
+
+            self.assertFalse(by_id[2]["result"].get("isError", False), msg=str(by_id[2]))
+            self.assertIn("实时运行总结", by_id[2]["result"]["structuredContent"]["overview"]["views"]["brief_text"])
+            self.assertFalse(by_id[3]["result"].get("isError", False), msg=str(by_id[3]))
+            self.assertIn("实时运行总结", by_id[3]["result"]["structuredContent"]["selected"]["brief_text"])
+            self.assertFalse(by_id[4]["result"].get("isError", False), msg=str(by_id[4]))
 
 
 if __name__ == "__main__":

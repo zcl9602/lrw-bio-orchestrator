@@ -110,6 +110,7 @@ def run_overview_multi_task_brief(
         agy_bin=eff_agy,
         agy_mode="stdin",
         expected_output_file=out_file,
+        quiet=True,
     )
     if raw.strip() and not out_file.is_file():
         write_text_utf8_lf(out_file, raw.strip() + "\n")

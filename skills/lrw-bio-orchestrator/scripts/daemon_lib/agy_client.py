@@ -264,6 +264,26 @@ def extract_fenced_files_fallback(stdout_text: str, task_dir: Path) -> int:
     return written
 
 
+def _resolve_agy_executable(first_token: str) -> str:
+    found = shutil.which(first_token)
+    if found:
+        return found
+    if first_token.lower() in ("agy", "agy.exe"):
+        cands: list[Path] = []
+        if IS_WINDOWS:
+            lad = os.environ.get("LOCALAPPDATA")
+            if lad:
+                cands.append(Path(lad) / "agy" / "bin" / "agy.exe")
+            cands.append(Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
+            cands.append(Path.home() / ".local" / "bin" / "agy.exe")
+        else:
+            cands.append(Path.home() / ".local" / "bin" / "agy")
+        for c in cands:
+            if c.is_file():
+                return str(c)
+    return first_token
+
+
 def _run_agy_stream_json_live(
     *,
     cmd: list[str],
@@ -271,6 +291,7 @@ def _run_agy_stream_json_live(
     cwd: Path,
     role: str,
     timeout_sec: int = DEFAULT_AGY_TURN_TIMEOUT_SEC,
+    quiet: bool = False,
 ) -> tuple[int, str, str, dict[str, Any] | None]:
     """实时流式运行 `agy --input-format stream-json --output-format stream-json`，带超时看门狗、零额外 token/磁盘开销"""
     proc = subprocess.Popen(
@@ -338,13 +359,14 @@ def _run_agy_stream_json_live(
     def _close_section() -> None:
         nonlocal active_section, need_nl
         if need_nl:
-            print("", flush=True)
+            if not quiet:
+                print("", flush=True)
             need_nl = False
         active_section = None
 
     def _emit_chunk(kind: str, text: str) -> None:
         nonlocal active_section, need_nl
-        if not text:
+        if not text or quiet:
             return
         if active_section != kind:
             _close_section()
@@ -389,7 +411,8 @@ def _run_agy_stream_json_live(
                     _close_section()
                     tool_name = su.get("tool_name") or su.get("name") or ""
                     extra = f" {tool_name}" if tool_name else ""
-                    print(f"[{role} 步骤] {step_type}{extra} ({state})", flush=True)
+                    if not quiet:
+                        print(f"[{role} 步骤] {step_type}{extra} ({state})", flush=True)
         elif ev == "result" and isinstance(obj.get("result"), dict):
             final_result = obj["result"]
 
@@ -438,6 +461,7 @@ def run_agy_agent(
     session_key: str | None = None,
     watch: dict[str, Any] | None = None,
     delta_instruction: str | None = None,
+    quiet: bool = False,
 ) -> str:
     """
     调用本地 AGY CLI（自动剥离 subagent 摘要段并注入无头禁调 MCP 约束）：
@@ -493,6 +517,10 @@ def run_agy_agent(
                 except Exception:
                     rollover_turns = 0
 
+    def _log(msg: str) -> None:
+        if not quiet:
+            print(msg, flush=True)
+
     fresh_prompt = full_prompt
     if expired_cid:
         by_turns = (
@@ -507,10 +535,9 @@ def run_agy_agent(
         else:
             reason_log = f"已闲置约 {idle_min} 分钟（缓存窗口已过）"
             reason_note = f"已闲置约 {idle_min} 分钟（Prompt 缓存已过期），已自动新开轻量会话避免全价冷读历史"
-        print(
+        _log(
             f"[会话轻量切换] role={role} 旧会话 {expired_cid[:8]}... {reason_log}，"
-            "新开轻量会话并附旧会话按需引用。",
-            flush=True,
+            "新开轻量会话并附旧会话按需引用。"
         )
         handoff_note = (
             f"[旧会话按需引用] 该任务上一轮会话{reason_note}。\n"
@@ -556,7 +583,7 @@ def run_agy_agent(
             mode_label = "template-stdin" if stdin_bytes is not None else "template-arg"
         else:
             base_parts = split_cli_command(agy_bin)
-            exe = shutil.which(base_parts[0]) or base_parts[0]
+            exe = _resolve_agy_executable(base_parts[0])
             use_stream_json = agy_mode == "stdin" or (IS_WINDOWS and len(prompt_to_send) > 7000)
             if use_stream_json:
                 cmd = [
@@ -602,19 +629,20 @@ def run_agy_agent(
 
         effort_label = f", effort={resolved_effort}" if resolved_effort else ""
         conv_label = f", conv={resume_cid[:8]}..." if resume_cid else ""
-        print(
-            f"[Agent 唤醒] role={role} | model={resolved_model} (tier={thinking_norm}{effort_label}{conv_label}) | mode={mode_label}",
-            flush=True,
+        _log(
+            f"[Agent 唤醒] role={role} | model={resolved_model} (tier={thinking_norm}{effort_label}{conv_label}) | mode={mode_label}"
         )
         t0 = time.monotonic()
 
         if use_stream_json:
             assert stdin_bytes is not None
+            stream_kw: dict[str, Any] = {"quiet": True} if quiet else {}
             rc, parsed_text, raw_stderr, final_result = _run_agy_stream_json_live(
                 cmd=cmd,
                 stdin_bytes=stdin_bytes,
                 cwd=task_dir,
                 role=role,
+                **stream_kw,
             )
             if rc != 0 and resolved_effort in ("xhigh", "exhigh") and not template:
                 alt_effort = "exhigh" if resolved_effort == "xhigh" else "high"
@@ -627,6 +655,7 @@ def run_agy_agent(
                     stdin_bytes=stdin_bytes,
                     cwd=task_dir,
                     role=role,
+                    **stream_kw,
                 )
             usage = (final_result or {}).get("usage") or {}
             dur = (final_result or {}).get("duration_seconds")
@@ -637,10 +666,9 @@ def run_agy_agent(
                 if k in usage
             ]
             status_s = (final_result or {}).get("status") or ("SUCCESS" if rc == 0 else f"EXIT_{rc}")
-            print(
+            _log(
                 f"[Agent 完成] role={role} | model={resolved_model} | status={status_s} | time={dur_s} | "
-                f"tokens=({' '.join(tok_parts) if tok_parts else 'n/a'})",
-                flush=True,
+                f"tokens=({' '.join(tok_parts) if tok_parts else 'n/a'})"
             )
             if rc != 0 or (final_result is not None and final_result.get("status") not in (None, "SUCCESS")):
                 err_detail = (final_result or {}).get("error") or raw_stderr.strip() or parsed_text[:800]
@@ -649,7 +677,7 @@ def run_agy_agent(
                     f"ERROR: {err_detail}\nSTDERR: {raw_stderr.strip()[:600]}"
                 )
                 if resume_cid and idx_try + 1 < len(attempt_specs):
-                    print(f"[会话回退] role={role} 旧会话 {resume_cid[:8]}... 不可用，自动新建会话并重发完整上下文", flush=True)
+                    _log(f"[会话回退] role={role} 旧会话 {resume_cid[:8]}... 不可用，自动新建会话并重发完整上下文")
                     continue
                 record_agent_activity(
                     task_dir,
@@ -710,7 +738,7 @@ def run_agy_agent(
                     f"STDERR: {raw_stderr.strip()}\nSTDOUT: {raw_stdout[:800]}"
                 )
                 if resume_cid and idx_try + 1 < len(attempt_specs):
-                    print(f"[会话回退] role={role} 旧会话 {resume_cid[:8]}... 不可用，自动新建会话并重发完整上下文", flush=True)
+                    _log(f"[会话回退] role={role} 旧会话 {resume_cid[:8]}... 不可用，自动新建会话并重发完整上下文")
                     continue
                 record_agent_activity(
                     task_dir,
@@ -724,17 +752,16 @@ def run_agy_agent(
                 raise last_err
             stdout_clean = raw_stdout.strip()
             if stdout_clean:
-                print(f"[{role} 输出]\n{stdout_clean}", flush=True)
+                _log(f"[{role} 输出]\n{stdout_clean}")
             # 说明：纯文本 --print 模式不返回 JSON conversation_id，仅 stream-json 模式支持记录并续聊复用
             if session_key and (saved_cid or expired_cid) and resume_cid is None and watch is not None:
                 convs = watch.get("conversations")
                 if isinstance(convs, dict) and session_key in convs:
                     convs.pop(session_key, None)
                     save_watch_state(task_dir, watch)
-            print(
+            _log(
                 f"[Agent 完成] role={role} | model={resolved_model} | status=SUCCESS | "
-                f"time={time.monotonic() - t0:.1f}s | chars={len(stdout_clean)}",
-                flush=True,
+                f"time={time.monotonic() - t0:.1f}s | chars={len(stdout_clean)}"
             )
             break
 
@@ -743,12 +770,12 @@ def run_agy_agent(
         if (post_mtime is None or post_mtime == pre_mtime) and stdout_clean:
             expected_output_file.parent.mkdir(parents=True, exist_ok=True)
             write_text_utf8_lf(expected_output_file, stdout_clean + "\n")
-            print(f"[已落盘] {expected_output_file}", flush=True)
+            _log(f"[已落盘] {expected_output_file}")
     elif role in ("engineer", "visual_designer") and stdout_clean:
         # 若工程师/美工通过工具直接写了 scripts/ 则保留；若只输出了文本块则自动解包
         written_n = extract_fenced_files_fallback(stdout_clean, task_dir)
         if written_n:
-            print(f"[已解包脚本] {written_n} 个文件 -> {task_dir / 'scripts'}", flush=True)
+            _log(f"[已解包脚本] {written_n} 个文件 -> {task_dir / 'scripts'}")
 
     record_agent_activity(
         task_dir,
