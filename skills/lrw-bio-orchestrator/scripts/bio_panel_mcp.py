@@ -1,13 +1,6 @@
 #!/usr/bin/env python3
 """
 LRW Bio Orchestrator 会话内聚零上下文侧边栏 MCP App 服务端（SEP-1865 / Antigravity aux_pane）。
-
-设计要点：
-1. 纯 Python 标准库实现 Stdio JSON-RPC 2.0 MCP Server（零 pip 第三方依赖，Windows/Linux/macOS 开箱即用）；
-2. 仅暴露 1 个会话侧边栏入口工具 `open_bio_panel`（严格按当前 `conversation_id` 主动探测并隔离本会话任务，绝不跨会话串台）；
-3. 其余交互动作（会话任务同步、模型与思考强度热切换、单轮无状态 `Helium Low` 状态总结、代码方案确认/打回、打开 `present-html` 演示稿）
-   均标记 `_meta.ui.visibility = ["app"]`——对大模型完全隐藏，占 0 个主对话上下文 Token；
-4. `tools/call` 采用工作线程并发分发 + stdout 写锁，生成总结期间绝不阻塞宿主 `ping` 或切换标签页。
 """
 
 from __future__ import annotations
@@ -38,11 +31,14 @@ from daemon_lib.core import (
 )
 from daemon_lib.panel_data import (
     build_panel_snapshot,
+    discover_session_tasks,
     is_task_daemon_alive,
     resolve_session_conversation_id,
 )
+from daemon_lib.panel_extract import run_overview_multi_task_brief
 from daemon_lib.state import (
     calc_scripts_sha256,
+    load_watch_state,
     register_task_for_panel,
 )
 from daemon_lib.walkthrough import write_confirm_response_signal
@@ -52,6 +48,10 @@ APP_URI = "ui://lrw-bio/panel.html"
 APP_MIME = "text/html;profile=mcp-app"
 DEFAULT_HTML_PATH = (_SCRIPTS_DIR.parent / "ui" / "bio_panel.html").resolve()
 DAEMON_RUNNER_PATH = (_SCRIPTS_DIR / "daemon_runner.py").resolve()
+
+
+def _has_gui_session() -> bool:
+    return bool(IS_WINDOWS or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
 def _child_env_with_cid(conversation_id: str) -> dict[str, str]:
@@ -65,13 +65,43 @@ def handle_run_brief(
     task_dir_str: str,
     question: str,
     data_dir: Path | None,
+    *,
     conversation_id: str = "",
+    scope: str = "task",
 ) -> dict[str, Any]:
+    allow_login = _has_gui_session()
+    if scope == "overview":
+        tasks, proj_root, _ = discover_session_tasks(
+            conversation_id=conversation_id,
+            hint_task_dir=task_dir_str or None,
+        )
+        if not tasks:
+            raise RuntimeError("当前会话暂无可探查的任务。")
+        running = [
+            td for td in tasks
+            if str(load_watch_state(td).get("phase") or "").upper() in ("RUNNING", "PROBING", "CODE_WRITING", "CODE_REVIEWING", "AUDITING")
+        ]
+        targets = running if running else tasks[:6]
+        eff_root = proj_root or targets[0].parent
+        run_overview_multi_task_brief(
+            running_tasks=targets,
+            proj_root=eff_root,
+            question=question,
+            allow_login=allow_login,
+        )
+        return build_panel_snapshot(
+            data_dir=data_dir,
+            selected_task_dir=task_dir_str or str(targets[0]),
+            conversation_id=conversation_id or None,
+        )
+
     td = Path(task_dir_str).expanduser().resolve()
     if not td.is_dir():
         raise RuntimeError(f"任务目录不存在: {td}")
     register_task_for_panel(td, conversation_id=conversation_id or None)
-    cmd = [sys.executable, "-u", str(DAEMON_RUNNER_PATH), "brief", str(td), "--no-login"]
+    cmd = [sys.executable, "-u", str(DAEMON_RUNNER_PATH), "brief", str(td)]
+    if not allow_login:
+        cmd.append("--no-login")
     if conversation_id:
         cmd.extend(["--conversation-id", conversation_id])
     if question.strip():
@@ -205,7 +235,6 @@ def handle_open_html_report(
     data_dir: Path | None,
     conversation_id: str = "",
 ) -> dict[str, Any]:
-    """在本地桌面默认浏览器打开 present-html 生成的静态 HTML 汇报文件（严格校验仅允许本会话任务/项目下的 .html 文件）。"""
     hp = Path(html_path_str).expanduser().resolve()
     if not hp.is_file() or hp.suffix.lower() != ".html":
         raise RuntimeError(f"无效的 HTML 结果文件: {hp}")
@@ -214,7 +243,7 @@ def handle_open_html_report(
         selected_task_dir=task_dir_str or None,
         conversation_id=conversation_id or None,
     )
-    allowed_paths = {
+    allowed_paths: set[str] = {
         str(Path(item["path"]).resolve())
         for item in [
             *(snap.get("overview", {}).get("present_html_files") or []),
@@ -222,11 +251,16 @@ def handle_open_html_report(
         ]
         if item.get("path")
     }
+    proj_root_str = str(snap.get("overview", {}).get("project_root") or "")
+    if proj_root_str and hp.is_file():
+        pr = Path(proj_root_str).resolve()
+        if pr in hp.parents:
+            allowed_paths.add(str(hp))
     if str(hp) not in allowed_paths:
         raise RuntimeError("安全拦截：仅允许打开当前会话任务或项目目录下的 HTML 结果汇报文件。")
 
     opened = False
-    if IS_WINDOWS or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+    if _has_gui_session():
         try:
             opened = bool(webbrowser.open(hp.as_uri()))
         except Exception:
@@ -300,16 +334,16 @@ def get_mcp_tools_manifest() -> list[dict[str, Any]]:
         },
         {
             "name": "panel_run_brief",
-            "title": "Generate Stateless Helium Low Status Summary",
-            "description": "App-only: run stateless single-turn Helium Low status summary (~3k tokens) from disk snapshot.",
+            "title": "Generate Live Status Summary",
+            "description": "App-only: probe remote/local server live status and generate concise status summary (single task or overview running tasks).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "conversation_id": {"type": "string"},
                     "task_dir": {"type": "string"},
+                    "scope": {"type": "string", "enum": ["task", "overview"]},
                     "question": {"type": "string"},
                 },
-                "required": ["task_dir"],
             },
             "_meta": APP_ONLY_META,
         },
@@ -413,8 +447,8 @@ class BioPanelMcpServer:
                 )
                 sel = snap.get("selected")
                 txt = (
-                    f"LRW Bio 会话面板已绑定（会话发现 {len(snap['tasks'])} 个子任务"
-                    + (f"，当前焦点: {sel['name']} [{sel['phase']}]" if sel else "")
+                    f"LRW Bio 会话面板已绑定（当前会话项目共 {len(snap['tasks'])} 个任务"
+                    + (f"，焦点: {sel['name']} [{sel['bucket_label']}]" if sel else "")
                     + "）。"
                 )
                 return {"content": [{"type": "text", "text": txt}], "structuredContent": snap}
@@ -428,12 +462,13 @@ class BioPanelMcpServer:
                 return {"content": [{"type": "text", "text": "已刷新任务详情"}], "structuredContent": snap}
             if name == "panel_run_brief":
                 snap = handle_run_brief(
-                    str(args["task_dir"]),
+                    str(args.get("task_dir") or ""),
                     str(args.get("question") or ""),
                     self.data_dir,
                     conversation_id=cid,
+                    scope=str(args.get("scope") or "task"),
                 )
-                return {"content": [{"type": "text", "text": "已生成最新状态总结"}], "structuredContent": snap}
+                return {"content": [{"type": "text", "text": "已刷新状态总结"}], "structuredContent": snap}
             if name == "panel_confirm_code":
                 snap = handle_confirm_code(
                     str(args["task_dir"]),
@@ -483,7 +518,7 @@ class BioPanelMcpServer:
                         "tools": {"listChanged": False},
                         "resources": {"listChanged": False},
                     },
-                    "serverInfo": {"name": "lrw-bio-panel", "version": "1.2.0"},
+                    "serverInfo": {"name": "lrw-bio-panel", "version": "1.3.0"},
                 },
             )
             return
@@ -500,7 +535,7 @@ class BioPanelMcpServer:
                         {
                             "uri": APP_URI,
                             "name": "LRW Bio Session Panel",
-                            "description": "Session-isolated side panel for multi-agent architecture, master-detail project map, representative code view, task status, and result presentation.",
+                            "description": "Session-isolated side panel for multi-agent architecture, master-detail project map, verified code view, live task status, and result viewer.",
                             "mimeType": APP_MIME,
                             "_meta": {"ui": {"prefersBorder": False}},
                         }

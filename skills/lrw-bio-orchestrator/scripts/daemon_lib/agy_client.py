@@ -64,8 +64,15 @@ def pack_scripts_only_for_review(scripts_dir: Path) -> str:
 
 def pack_files_for_single_turn_review(spec_file: Path, scripts_dir: Path) -> str:
     spec_chunk = f"=== 01_spec.md ===\n{spec_file.read_text(encoding='utf-8-sig')}"
+    wt_file = spec_file.parent / "01b_code_walkthrough.md"
+    wt_chunk = (
+        f"\n\n=== 01b_code_walkthrough.md (工程师提交的面板代表性命令与自写脚本原理摘要，请按红线9核验有无遗漏/虚假/套壳) ===\n"
+        f"{wt_file.read_text(encoding='utf-8-sig')}"
+        if wt_file.is_file()
+        else ""
+    )
     scripts_chunk = pack_scripts_only_for_review(scripts_dir)
-    return f"{spec_chunk}\n\n{scripts_chunk}" if scripts_chunk else spec_chunk
+    return f"{spec_chunk}{wt_chunk}\n\n{scripts_chunk}" if scripts_chunk else f"{spec_chunk}{wt_chunk}"
 
 
 def save_review_baseline(
@@ -190,16 +197,24 @@ def build_incremental_review_pack(
     ]
     change_body = "\n\n".join([*diff_blocks, *added_blocks]) or "(scripts/ 与上一轮审核基线内容完全一致，请重点结合最新 smoke_test 复核)"
 
+    wt_file = spec_file.parent / "01b_code_walkthrough.md"
+    wt_excerpt = (
+        f"\n\n=== 最新代码摘要 (01b_code_walkthrough.md，请同步核验与本次改动代码一致无虚假遗漏) ===\n"
+        f"{wt_file.read_text(encoding='utf-8-sig')[:6000]}"
+        if wt_file.is_file()
+        else ""
+    )
     delta_instruction = (
         f"【增量复审 | attempt={attempt}, review_round={rev_round} | BACKEND={target_backend}】\n"
         "请基于本会话已审过的代码基线，聚焦核验：\n"
         "1. 上一轮 REJECTED 列出的每条问题是否已真正修到位；\n"
         "2. 本次 diff 改动及上下游接口是否引入新的语法、坐标、吞错、并发竞态或路径红线问题；\n"
-        "3. 最新 smoke_test 记录是否通过且与改动一致。\n"
+        "3. 最新 smoke_test 记录及 01b_code_walkthrough.md 代表性命令/自写脚本原理摘要是否真实可靠、与改动一致。\n"
         "首行仍必须严格输出 `STATUS: APPROVED` 或 `STATUS: REJECTED`。\n\n"
         + "\n".join(summary_lines)
-        + f"\n\n=== 最新工程师 smoke_test 记录 (state/smoke_test.md) ===\n{smoke_context}\n\n"
-        + change_body
+        + f"\n\n=== 最新工程师 smoke_test 记录 (state/smoke_test.md) ===\n{smoke_context}"
+        + wt_excerpt
+        + f"\n\n{change_body}"
         + f"\n\n锚点路径（仅在上下文被压缩或需核实完整上下文时回读）: spec={spec_file} | env={server_doc} | scripts={scripts_dir}"
     )
 

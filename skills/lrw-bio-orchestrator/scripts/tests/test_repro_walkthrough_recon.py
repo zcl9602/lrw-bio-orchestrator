@@ -532,11 +532,14 @@ class TestBioPanelMcpApp(unittest.TestCase):
             ag_cfg_file = root / "agent_models.json"
             brain_dir = root / "brain"
 
-            # Conversation Alpha owns a 2-stage project (01_qc completed with present-html, 02_deg running on server)
+            # Conversation Alpha owns a 4-stage project covering all 4 status buckets:
+            # running (02_deg_model), not_started (03_unstarted), completed (01_qc_curation), error (04_broken)
             proj_a = root / "proj_alpha"
             t_a1 = proj_a / "01_qc_curation"
             t_a2 = proj_a / "02_deg_model"
-            for t in (t_a1, t_a2):
+            t_a3 = proj_a / "03_unstarted"
+            t_a4 = proj_a / "04_broken"
+            for t in (t_a1, t_a2, t_a3, t_a4):
                 (t / "scripts").mkdir(parents=True)
                 (t / "state").mkdir(parents=True)
             (proj_a / "PROJECT_MAP.md").write_text(
@@ -547,11 +550,33 @@ class TestBioPanelMcpApp(unittest.TestCase):
             (proj_a / "docs" / "final_present.html").write_text("<!doctype html><html><body>Report</body></html>", encoding="utf-8")
 
             (t_a1 / "01_spec.md").write_text("- BACKEND: lrw\n- WORKSPACE: clusterA\n## 1. Goal\n完成样本质控清洗。\n", encoding="utf-8")
-            (t_a1 / "scripts" / "run.sh").write_text('#!/usr/bin/env bash\n# 过滤低质量样本并输出质控矩阵\npython3 scripts/filter.py --min-reads 1000\n', encoding="utf-8")
+            (t_a1 / "scripts" / "commands.txt").write_text("/usr/bin/bash ./scripts/run.sh mPG\n", encoding="utf-8")
+            (t_a1 / "scripts" / "run.sh").write_text(
+                '#!/usr/bin/env bash\n'
+                'HIFIASM_BIN="/share/soft/bin/hifiasm"\n'
+                'HELPERS="scripts/filter_qc.py"\n'
+                'if ! "$HIFIASM_BIN" --primary --hom-cov 39 -t 64 -o mPG.asm reads.fq.gz; then exit 1; fi\n'
+                'python3 "$HELPERS" --min-reads 1000\n',
+                encoding="utf-8",
+            )
+            (t_a1 / "scripts" / "filter_qc.py").write_text(
+                '"""过滤低质量组装片段并汇总 N50 与标记支持度。"""\n'
+                'MIN_CONTIG_LEN = 10000\n'
+                'OUT_TSV = "results/qc_summary.tsv"\n'
+                'def compute_contig_qc():\n'
+                '    """流式统计 contig 长度与 QV 分布"""\n'
+                '    return True\n',
+                encoding="utf-8",
+            )
             (t_a1 / "README.md").write_text("# 阶段 01 归档结论\n共保留 48 个高质量样本，中位测序深度 42.5M。\n", encoding="utf-8")
+            (t_a1 / "docs").mkdir()
+            (t_a1 / "docs" / "stage01_report.html").write_text("<!doctype html><html><body>Stage1</body></html>", encoding="utf-8")
 
             (t_a2 / "01_spec.md").write_text("- BACKEND: lrw\n- WORKSPACE: clusterA\n## 1. Goal\n拟合顺反表达模型。\n", encoding="utf-8")
             (t_a2 / "scripts" / "run.sh").write_text("#!/usr/bin/env bash\nRscript scripts/fit_cistrans.R\n", encoding="utf-8")
+
+            (t_a3 / "00_request.md").write_text("# 待启动阶段\n后续富集验证。\n", encoding="utf-8")
+            (t_a4 / "01_spec.md").write_text("- BACKEND: lrw\n- WORKSPACE: clusterA\n## 1. Goal\n异常阶段。\n", encoding="utf-8")
 
             # Conversation Beta owns an unrelated project (must NEVER leak into Conversation Alpha)
             proj_b = root / "proj_beta"
@@ -559,7 +584,6 @@ class TestBioPanelMcpApp(unittest.TestCase):
             (t_b1 / "state").mkdir(parents=True)
             (t_b1 / "01_spec.md").write_text("- BACKEND: local\n## 1. Goal\n另一个无关会话项目。\n", encoding="utf-8")
 
-            # Simulate brain/<cid>/.system_generated/logs/transcript.jsonl for active zero-token discovery
             tr_a = brain_dir / "conv-alpha" / ".system_generated" / "logs" / "transcript.jsonl"
             tr_a.parent.mkdir(parents=True)
             tr_a.write_text(
@@ -584,11 +608,9 @@ class TestBioPanelMcpApp(unittest.TestCase):
                 },
                 clear=False,
             ):
-                # Register Beta task under conv-beta
                 with mock.patch.dict("os.environ", {"ANTIGRAVITY_ROOT_CONVERSATION_ID": "conv-beta"}, clear=False):
                     state.save_watch_state(t_b1, {"phase": "COMPLETED", "attempt": 1})
 
-                # Update Alpha task states (t_a1 completed, t_a2 running on server without explicit co_pi_review dict)
                 with mock.patch.dict("os.environ", {"ANTIGRAVITY_ROOT_CONVERSATION_ID": "conv-alpha"}, clear=False):
                     state.save_watch_state(t_a1, {"phase": "COMPLETED", "attempt": 1, "approved_sha256": "abc1234567890"})
                     state.save_watch_state(
@@ -600,32 +622,49 @@ class TestBioPanelMcpApp(unittest.TestCase):
                             "receipt": {"backend": "lrw", "workspace_name": "clusterA", "job_id": "990123"},
                         },
                     )
+                    state.save_watch_state(t_a4, {"phase": "CIRCUIT_BROKEN", "attempt": 3})
 
                 srv = bio_panel_mcp.BioPanelMcpServer(data_dir=root / "pdata")
 
-                # Querying conv-alpha actively discovers ONLY proj_alpha's 2 stage tasks in stage order (总-分), zero Beta leakage
+                # Strictly sorted by: 正在运行 -> 未启动 -> 已完成 -> 错误, and zero Beta leakage
                 snap_a = srv.dispatch_tool_call("panel_list_tasks", {"conversation_id": "conv-alpha"})["structuredContent"]
                 self.assertEqual(snap_a["conversation_id"], "conv-alpha")
-                self.assertEqual([x["name"] for x in snap_a["tasks"]], ["01_qc_curation", "02_deg_model"])
-                self.assertEqual(snap_a["overview"]["counts"]["total"], 2)
-                self.assertEqual(snap_a["overview"]["counts"]["completed"], 1)
-                self.assertEqual(snap_a["overview"]["counts"]["running"], 1)
-                self.assertIn("顺反调控", snap_a["overview"]["scientific_goal"])
+                self.assertEqual(
+                    [(x["name"], x["bucket_label"]) for x in snap_a["tasks"]],
+                    [
+                        ("02_deg_model", "正在运行"),
+                        ("03_unstarted", "未启动"),
+                        ("01_qc_curation", "已完成"),
+                        ("04_broken", "错误"),
+                    ],
+                )
+                # Project-level HTML belongs to overview, never miscounted onto unstarted sub-task 03_unstarted
+                by_task_name = {x["name"]: x for x in snap_a["tasks"]}
+                self.assertEqual(by_task_name["03_unstarted"]["present_html_count"], 0)
+                self.assertEqual(by_task_name["01_qc_curation"]["present_html_count"], 1)
+                self.assertEqual(snap_a["overview"]["present_html_files"][0]["label"], "final_present.html")
 
-                # Server sticker highlights active running job on t_a2 and Co-PI shows completed ✓
+                # Overview 3-views focus strictly on currently running tasks (02_deg_model)
+                self.assertTrue(snap_a["overview"]["views"]["is_running_only"])
+                self.assertEqual(len(snap_a["overview"]["views"]["status_items"]), 1)
+                self.assertEqual(snap_a["overview"]["views"]["status_items"][0]["name"], "02_deg_model")
+
+                # Server activity has no task-name/job-id badge clutter
                 self.assertTrue(snap_a["server_activity"]["is_running"])
-                self.assertEqual(snap_a["server_activity"]["target_task_name"], "02_deg_model")
-                self.assertTrue(all(x["co_pi_done"] for x in snap_a["tasks"]))
+                self.assertNotIn("badge", snap_a["server_activity"])
 
-                # Clicking t_a1 inspects Code View (representative commands) & Result View (README + present-html)
+                # Penetrating wrapper commands.txt (`bash ./scripts/run.sh`) extracts real `hifiasm --primary ...` + custom script logic
                 det_a1 = srv.dispatch_tool_call(
                     "panel_get_task",
                     {"conversation_id": "conv-alpha", "task_dir": str(t_a1)},
                 )["structuredContent"]["selected"]
-                self.assertIn("filter.py --min-reads 1000", det_a1["code_view"]["representative_commands"])
-                self.assertTrue(det_a1["result_view"]["ready"])
-                self.assertIn("48 个高质量样本", det_a1["result_view"]["conclusion_md"])
-                self.assertEqual(det_a1["result_view"]["present_html_files"][0]["label"], "final_present.html")
+                eff_cmds_joined = "\n".join(det_a1["code_view"]["effective_commands"])
+                self.assertIn("hifiasm --primary --hom-cov 39", eff_cmds_joined)
+                self.assertNotIn("/usr/bin/bash ./scripts/run.sh", eff_cmds_joined)
+                cs0 = det_a1["code_view"]["custom_scripts"][0]
+                self.assertIn("过滤低质量组装片段", cs0["purpose"])
+                self.assertTrue(any("compute_contig_qc()" in lp for lp in cs0["logic_points"]))
+                self.assertEqual(det_a1["result_view"]["present_html_files"][0]["label"], "stage01_report.html")
 
                 # Cross-session security: conv-beta cannot open conv-alpha's HTML report
                 cross_html = srv.dispatch_tool_call(

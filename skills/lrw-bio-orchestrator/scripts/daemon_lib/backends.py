@@ -701,21 +701,61 @@ def query_lrw_job_once(bridge: LrwMcpBridge, receipt: dict[str, Any], tail_lines
 
         stdout_raw = str(diag.get("stdout_tail") or "")
         stderr_raw = str(diag.get("stderr_tail") or "")
-        if htype == "scheduler_array" and done:
-            if rc is not None and rc != 0:
-                arr_err, arr_out = collect_array_failure_diagnostics(bridge, receipt)
-                if arr_err:
-                    stderr_raw = f"{arr_err}\n\n{stderr_raw}".strip() if stderr_raw.strip() else arr_err
-                if arr_out:
-                    stdout_raw = f"{arr_out}\n\n{stdout_raw}".strip() if stdout_raw.strip() else arr_out
-            if not stdout_raw.strip() and not stderr_raw.strip():
+        if htype == "scheduler_array" and done and rc is not None and rc != 0:
+            arr_err, arr_out = collect_array_failure_diagnostics(bridge, receipt)
+            if arr_err:
+                stderr_raw = f"{arr_err}\n\n{stderr_raw}".strip() if stderr_raw.strip() else arr_err
+            if arr_out:
+                stdout_raw = f"{arr_out}\n\n{stdout_raw}".strip() if stdout_raw.strip() else arr_out
+
+        # 运行中或完结阵列/调度作业若 diagnose 未返回日志尾部，主动补拉 slurm_status / slurm_logs 与 array.0001 子任务实时日志
+        if not stdout_raw.strip() and not stderr_raw.strip():
+            try:
+                logs_res = bridge.call_tool("workspace_slurm_logs", {"workspace_id": ws_id, "job_id": job_id})
+                if isinstance(logs_res, dict):
+                    stdout_raw = str(logs_res.get("stdout") or logs_res.get("stdout_tail") or "")
+                    stderr_raw = str(logs_res.get("stderr") or logs_res.get("stderr_tail") or "")
+                elif isinstance(logs_res, str):
+                    stdout_raw = logs_res
+            except Exception:
+                pass
+
+        run_rel = str(receipt.get("run_relative") or "").replace("\\", "/").strip("/")
+        if htype == "scheduler_array" and run_rel and (not stdout_raw.strip() and not stderr_raw.strip()):
+            for stream_sub, target_kind in (("out", "out"), ("err", "err")):
                 try:
-                    logs_res = bridge.call_tool("workspace_slurm_logs", {"workspace_id": ws_id, "job_id": job_id})
-                    if isinstance(logs_res, dict):
-                        stdout_raw = str(logs_res.get("stdout") or logs_res.get("stdout_tail") or "")
-                        stderr_raw = str(logs_res.get("stderr") or logs_res.get("stderr_tail") or "")
-                    elif isinstance(logs_res, str):
-                        stdout_raw = logs_res
+                    sf = bridge.call_tool(
+                        "workspace_search_files",
+                        {
+                            "workspace_id": ws_id,
+                            "root": "work",
+                            "relative_path": f"{run_rel}/array.0001/{stream_sub}",
+                            "max_results": 8,
+                            "timeout_sec": 30,
+                        },
+                    )
+                    entries = sf.get("files") or sf.get("entries") or sf.get("matches") or []
+                    chunks: list[str] = []
+                    for it in entries[:4]:
+                        rel_f = (it.get("relative_path") or it.get("path") or it.get("name") or "") if isinstance(it, dict) else str(it)
+                        rel_f = str(rel_f).strip("/")
+                        if not rel_f:
+                            continue
+                        if not rel_f.startswith(run_rel):
+                            rel_f = f"{run_rel}/array.0001/{stream_sub}/{Path(rel_f).name}"
+                        rf = bridge.call_tool(
+                            "workspace_read_file",
+                            {"workspace_id": ws_id, "root": "work", "relative_path": rel_f, "timeout_sec": 30},
+                        )
+                        c_txt = str(rf.get("content") or "").strip()
+                        if c_txt:
+                            tail_c = "\n".join(c_txt.splitlines()[-18:])
+                            chunks.append(f"[{Path(rel_f).name}]\n{tail_c}")
+                    if chunks:
+                        if target_kind == "out":
+                            stdout_raw = "\n\n".join(chunks)
+                        else:
+                            stderr_raw = "\n\n".join(chunks)
                 except Exception:
                     pass
 

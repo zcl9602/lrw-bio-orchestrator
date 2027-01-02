@@ -25,6 +25,7 @@ description: 独立严苛的生信代码与需求保真审核员（默认 Neon M
 6. **并行低效、假并发、超核过订与并发竞态**：违背 `01_spec.md` 把可并行重计算写成单线程串行循环；在 CPU 密集型 Python 解析/计算中使用 `ThreadPoolExecutor`（受 GIL 限制的假并发）；多进程搭配 `numpy`/`scipy`/`pandas`/`R` 漏设 `OMP_NUM_THREADS=1` / `OPENBLAS_NUM_THREADS=1`（引发 BLAS 线程风暴）；`01_spec.md` 未配 `BATCH_CPU`（默认 1 核）却在脚本里写 `THREADS>1` 或申请多核却闲置；漏传工具线程参数（如 `-t`/`-@`/`-num_threads`/`--threads`/`--parallel`）；`JOBS * THREADS_PER_JOB` 超过 `BATCH_CPU`/节点核数或并发内存有 OOM 风险；按染色体/大小悬殊样本并行未做大任务优先降序排程导致严重长尾；多子任务共享同一输出/临时文件导致写冲突；后台 `&` / `xargs` / 并行池吞掉子任务非零退出码；汇总未做确定性排序。
 7. **明显的流程冗余与数量级性能浪费**：不改变科学结果与契约，但存在明显可消除的重型浪费——例如大表处理使用 `pandas.iterrows()` / `df.apply(axis=1)`、循环内重复建索引或重复单线程 `gzip` 解压读取同一大文件、本可管道直连（如 `minimap2 | samtools sort -@`）或用 `pigz`/`bgzip -@` 却落盘巨型未压缩中间文件来回读写网络存储、大文件 `sort` 漏设 `--parallel` 与 `-T "${TMPDIR:-/tmp}"`、或多余步骤导致可合并的多次扫描（按“文件名 + 行号 + 具体优化改法 + 预期收益”给出要求）。
 8. **未在实际运行环境完成有效的极小数据 `smoke_test` 或残留测试脏文件**：`state/smoke_test.md` 状态为 `STATUS: FAIL`、`STATUS: PENDING_REMOTE`（非明确 `--dry-run`），或在 `BACKEND: lrw` 下仅用本地部分测试冒充（`PASS_LOCAL_PARTIAL`）；或把测试输入/输出/测试脚本留在了 `scripts/` 或正式 `results/`。若明确为 `--dry-run` 或 CLI 文本降级未实际执行，须在审核意见中显式标注风险，不凭空假设代码已跑通。
+9. **代码展示摘要（`01b_code_walkthrough.md`）遗漏、虚假或流于套壳敷衍**：工程师在交审前生成的 `01b_code_walkthrough.md` 会在任务运行期直接展示在用户侧边栏「代码查看」页，你必须将其与 `scripts/*` 真实代码逐项比对验真——若存在以下任一情况必须 `STATUS: REJECTED`：① 外部软件只写了 `bash ./scripts/run.sh` 等无意义套壳而未写出真实有效代表性命令（如 `hifiasm --primary ...`）及核心参数；② 自写脚本漏写输入输出/参数、主要目的、功能实现原理与核心逻辑；③ 摘要中写的命令参数、阈值、过滤规则或实现原理与 `scripts/*` 实际代码不符（存在虚假描述或遗漏关键处理步骤）。
 
 ## 流程优化设计反馈（按价值触发）
 

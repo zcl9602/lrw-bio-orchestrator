@@ -1,4 +1,4 @@
-"""会话级任务主动探测与严格隔离、全局地图总-分聚合，以及代码查看/任务状态/结果查看三视图数据组装。"""
+"""会话级任务主动探测与单项目收敛隔离、四态分类排序（正在运行/未启动/已完成/错误）、总览与子任务三视图数据组装。"""
 
 from __future__ import annotations
 
@@ -21,9 +21,9 @@ from .core import (
     now_iso,
     read_text_utf8,
 )
+from .panel_extract import build_final_code_view
 from .project_map import resolve_project_map_path
 from .state import (
-    calc_scripts_sha256,
     denoise_log_text,
     detect_current_conversation_id,
     get_panel_registry_path,
@@ -33,23 +33,35 @@ from .state import (
     parse_spec_header,
     register_task_for_panel,
 )
-from .walkthrough import WALKTHROUGH_FILENAME, WALKTHROUGH_WAIT_NOTICE
+from .walkthrough import WALKTHROUGH_FILENAME
 
 
-RUNNING_PHASES = {"RUNNING", "PROBING"}
+SERVER_EXEC_PHASES = {"RUNNING", "PROBING"}
+ACTIVE_BUCKET_PHASES = {"RUNNING", "PROBING", "CODE_WRITING", "CODE_REVIEWING", "WAITING_CODE_CONFIRM", "AUDITING"}
 DONE_PHASES = {"COMPLETED", "ARRAY_COMPLETED"}
-ATTN_PHASES = {
-    "WAITING_CODE_CONFIRM",
-    "DEBATING",
-    "NEED_HUMAN",
+ERROR_PHASES = {
     "EXEC_FAILED",
+    "CIRCUIT_BROKEN",
     "ESCALATED_STATIC_REVIEW",
     "ESCALATED_DATA_ANOMALY",
     "AUDIT_RETRY",
     "AUDIT_ERROR",
-    "CIRCUIT_BROKEN",
     "ESCALATED",
     "UNKNOWN_NEEDS_CHECK",
+    "CANCELLED",
+}
+
+BUCKET_LABELS = {
+    "running": "正在运行",
+    "not_started": "未启动",
+    "completed": "已完成",
+    "error": "错误",
+}
+BUCKET_SORT_RANK = {
+    "running": 0,
+    "not_started": 1,
+    "completed": 2,
+    "error": 3,
 }
 
 _PATH_TOKEN_RE = re.compile(
@@ -79,6 +91,18 @@ def is_task_daemon_alive(task_dir: Path) -> bool:
         return bool(pid and is_local_pid_alive(pid))
     except Exception:
         return False
+
+
+def classify_task_status_bucket(phase: str, daemon_alive: bool, handle_id: str) -> tuple[str, str, int]:
+    """将任务严格归为四态：正在运行(0) -> 未启动(1) -> 已完成(2) -> 错误(3)。"""
+    p = (phase or "INIT").upper()
+    if p in ERROR_PHASES:
+        return ("error", BUCKET_LABELS["error"], BUCKET_SORT_RANK["error"])
+    if p in DONE_PHASES:
+        return ("completed", BUCKET_LABELS["completed"], BUCKET_SORT_RANK["completed"])
+    if p in ACTIVE_BUCKET_PHASES or (daemon_alive and handle_id != "-"):
+        return ("running", BUCKET_LABELS["running"], BUCKET_SORT_RANK["running"])
+    return ("not_started", BUCKET_LABELS["not_started"], BUCKET_SORT_RANK["not_started"])
 
 
 def get_brain_root() -> Path:
@@ -115,12 +139,6 @@ def resolve_session_conversation_id(
     meta: dict[str, Any] | None = None,
     selected_task_dir: str | None = None,
 ) -> str:
-    """
-    解析面板当前所在的会话 ID：
-    1. 优先取工具显式传入的 conversation_id 或宿主 _meta 中的会话标识；
-    2. 其次取当前进程环境变量（单测或子进程直调场景）或显式传入 task_dir 已绑定的 conversation_id；
-    3. 最后从 <appDataDir>/brain/ 自动定位最近活跃的根交互会话（排除 subagent 与无头 CLI 子会话）。
-    """
     if explicit_cid and str(explicit_cid).strip():
         return str(explicit_cid).strip()
     if isinstance(meta, dict):
@@ -192,6 +210,15 @@ def _normalize_candidate_path(raw: str) -> Path | None:
     return None
 
 
+def _project_root_of_task(td: Path) -> Path:
+    sf = td / "01_spec.md"
+    smeta = parse_spec_header(sf) if sf.is_file() else None
+    pm = resolve_project_map_path(td, spec_meta=smeta)
+    if pm.is_file():
+        return pm.parent.resolve()
+    return td.parent.resolve()
+
+
 def _scan_project_stage_tasks(proj_root: Path, out_set: set[Path], out_list: list[Path]) -> None:
     if not proj_root.is_dir():
         return
@@ -222,10 +249,6 @@ def _scan_project_stage_tasks(proj_root: Path, out_set: set[Path], out_list: lis
 
 
 def scan_conversation_transcript_context(conversation_id: str) -> tuple[list[Path], list[Path], bool]:
-    """
-    零 Token 扫描指定会话（及其直接创建的 subagent 与后台任务日志）在磁盘上触达的任务目录与项目根目录。
-    返回 `(task_dirs, project_roots, session_has_co_pi)`，严格只读当前会话自己的目录，绝不跨会话串台。
-    """
     if not conversation_id:
         return [], [], False
     brain = get_brain_root()
@@ -255,7 +278,6 @@ def scan_conversation_transcript_context(conversation_id: str) -> tuple[list[Pat
         try:
             sz = fp.stat().st_size
             with fp.open("rb") as fh:
-                # 超长会话读取头 256KB + 尾 1.5MB，保证开局项目路径与最新阶段任务都在毫秒级命中
                 if sz > 1_800_000:
                     chunk = fh.read(262_144) + b"\n"
                     fh.seek(max(0, sz - 1_500_000))
@@ -283,15 +305,14 @@ def scan_conversation_transcript_context(conversation_id: str) -> tuple[list[Pat
         if rp not in tasks_set and is_task_dir(rp):
             tasks_set.add(rp)
             tasks_list.append(rp)
-            pm = resolve_project_map_path(rp)
-            if pm.is_file() and pm.parent.resolve() not in proj_roots:
-                proj_roots.append(pm.parent.resolve())
+            pr = _project_root_of_task(rp)
+            if pr not in proj_roots:
+                proj_roots.append(pr)
 
     for tok in raw_tokens:
         p = _normalize_candidate_path(tok)
         if p is None:
             continue
-        # 跳过插件源码目录与系统临时目录
         p_posix = p.as_posix().lower()
         if "/plugins/lrw-bio-orchestrator" in p_posix or "/antigravity/brain/" in p_posix:
             continue
@@ -313,40 +334,45 @@ def scan_conversation_transcript_context(conversation_id: str) -> tuple[list[Pat
                 if pr not in proj_roots:
                     proj_roots.append(pr)
 
-    # 将本会话触达项目根目录（含 PROJECT_MAP.md）下的同项目分阶段子任务一并纳入总-分视图
-    for pr in list(proj_roots):
-        _scan_project_stage_tasks(pr, tasks_set, tasks_list)
-
     return tasks_list, proj_roots, has_co_pi
+
+
+def _task_mtime(td: Path) -> float:
+    for rel in ("state/job_watch.json", WALKTHROUGH_FILENAME, "01_spec.md", "01_method_draft.md", "00_request.md"):
+        fp = td / rel
+        if fp.is_file():
+            try:
+                return fp.stat().st_mtime
+            except Exception:
+                pass
+    return 0.0
 
 
 def discover_session_tasks(
     *,
     conversation_id: str,
     hint_task_dir: str | None = None,
-) -> tuple[list[Path], list[Path], bool]:
+) -> tuple[list[Path], Path | None, bool]:
     """
-    严格按会话隔离发现当前会话内的全部任务（禁止跨会话展示其他项目的历史任务）：
-    1. 主动扫描当前会话 `transcript.jsonl` 触达的任务与同项目分阶段任务（无需先跑 daemon_runner.py 也能即时发现）；
-    2. 合并 `task_registry.json` / `job_watch.json` 中已绑定同一 `conversation_id` 的任务；
-    3. 若当前会话显式传入 `hint_task_dir`（如主对话调用 `open_bio_panel(task_dir=...)`），将该任务自动绑定到当前会话并纳入同项目子任务。
+    主动探测并严格收敛到当前会话的唯一活跃项目（防止对话文本里顺带引用的其他旧项目报错路径混进总-分列表）。
     """
     seen: set[Path] = set()
-    tasks: list[Path] = []
-    proj_roots: list[Path] = []
+    cands: list[Path] = []
+    bound_set: set[Path] = set()
 
-    def _collect(td: Path) -> None:
+    def _collect(td: Path, is_bound: bool = False) -> None:
         try:
             rp = td.resolve()
         except Exception:
             return
-        if rp not in seen and is_task_dir(rp):
-            seen.add(rp)
-            tasks.append(rp)
-            pm = resolve_project_map_path(rp)
-            if pm.is_file() and pm.parent.resolve() not in proj_roots:
-                proj_roots.append(pm.parent.resolve())
+        if is_task_dir(rp):
+            if rp not in seen:
+                seen.add(rp)
+                cands.append(rp)
+            if is_bound:
+                bound_set.add(rp)
 
+    pinned_proj: Path | None = None
     if hint_task_dir:
         hp = Path(hint_task_dir).expanduser()
         if hp.exists():
@@ -354,18 +380,11 @@ def discover_session_tasks(
             if is_task_dir(hp_r):
                 if conversation_id:
                     register_task_for_panel(hp_r, conversation_id=conversation_id)
-                _collect(hp_r)
+                _collect(hp_r, is_bound=True)
+                pinned_proj = _project_root_of_task(hp_r)
             elif hp_r.is_dir():
-                if (hp_r / "PROJECT_MAP.md").is_file() and hp_r not in proj_roots:
-                    proj_roots.append(hp_r)
-                _scan_project_stage_tasks(hp_r, seen, tasks)
-
-    tr_tasks, tr_roots, has_co_pi = scan_conversation_transcript_context(conversation_id)
-    for pr in tr_roots:
-        if pr not in proj_roots:
-            proj_roots.append(pr)
-    for td in tr_tasks:
-        _collect(td)
+                pinned_proj = hp_r
+                _scan_project_stage_tasks(hp_r, seen, cands)
 
     reg_p = get_panel_registry_path()
     if reg_p.is_file():
@@ -386,42 +405,80 @@ def discover_session_tasks(
                         reg_cids.append(wcs)
                 if conversation_id:
                     if conversation_id in reg_cids:
-                        _collect(rp)
+                        _collect(rp, is_bound=True)
                 elif not hint_task_dir and os.environ.get("LRW_BIO_TASK_REGISTRY"):
-                    # 仅在无脑目录的隔离单测显式指定 LRW_BIO_TASK_REGISTRY 时兼容空会话读取
-                    _collect(rp)
+                    _collect(rp, is_bound=True)
         except Exception:
             pass
 
-    for pr in list(proj_roots):
-        _scan_project_stage_tasks(pr, seen, tasks)
+    tr_tasks, tr_roots, has_co_pi = scan_conversation_transcript_context(conversation_id)
+    for td in tr_tasks:
+        _collect(td, is_bound=False)
+    for pr in tr_roots:
+        _scan_project_stage_tasks(pr, seen, cands)
 
-    # 按自然阶段编号排序（如 01_xxx -> 02_xxx -> 03_xxx），无阶段前缀按创建时间升序，符合总-分叙事脉络
-    def _stage_sort_key(td: Path) -> tuple[int, str]:
-        m = re.match(r"^(?:stage[_-]?)?(\d{1,3}[a-zA-Z]?)[_.-]", td.name, re.I)
-        if not m:
-            m2 = re.search(r"[_-](\d{2}[a-zA-Z]?)[_-]", td.name)
-            token = m2.group(1) if m2 else ""
-        else:
-            token = m.group(1)
-        if token:
-            num_m = re.match(r"^(\d+)(.*)$", token)
-            if num_m:
-                return (int(num_m.group(1)), f"{num_m.group(2).lower()}_{td.name.lower()}")
-        return (999, td.name.lower())
+    if not cands:
+        return [], pinned_proj or (tr_roots[-1] if tr_roots else None), has_co_pi
 
-    tasks.sort(key=_stage_sort_key)
-    return tasks[:40], proj_roots, has_co_pi
+    # 若候选任务横跨多个无关项目根（例如聊天里粘贴过其他课题的日志片段），自动收敛到当前真正活跃的唯一项目根
+    by_proj: dict[Path, list[Path]] = {}
+    for td in cands:
+        pr = _project_root_of_task(td)
+        by_proj.setdefault(pr, []).append(td)
+
+    if pinned_proj is not None and pinned_proj in by_proj:
+        active_proj = pinned_proj
+    elif len(by_proj) == 1:
+        active_proj = next(iter(by_proj.keys()))
+    else:
+        def _proj_score(pr: Path) -> tuple[int, int, float]:
+            pts = by_proj[pr]
+            has_bound = int(any(t in bound_set for t in pts))
+            running_n = sum(
+                1 for t in pts
+                if str(load_watch_state(t).get("phase") or "").upper() in ACTIVE_BUCKET_PHASES
+            )
+            latest_mt = max((_task_mtime(t) for t in pts), default=0.0)
+            return (has_bound, running_n, latest_mt)
+
+        active_proj = max(by_proj.keys(), key=_proj_score)
+
+    scoped_set: set[Path] = set(by_proj.get(active_proj, []))
+    scoped_list: list[Path] = list(scoped_set)
+    _scan_project_stage_tasks(active_proj, scoped_set, scoped_list)
+    return scoped_list[:40], active_proj, has_co_pi
+
+
+def _stage_order_tuple(name: str) -> tuple[int, str]:
+    m = re.match(r"^(?:stage[_-]?)?(\d{1,3}[a-zA-Z]?)[_.-]", name, re.I)
+    if not m:
+        m2 = re.search(r"[_-](?:stage[_-]?)?(\d{2}[a-zA-Z]?)[_-]", name, re.I)
+        token = m2.group(1) if m2 else ""
+    else:
+        token = m.group(1)
+    if token:
+        nm = re.match(r"^(\d+)(.*)$", token)
+        if nm:
+            return (int(nm.group(1)), f"{nm.group(2).lower()}_{name.lower()}")
+    return (999, name.lower())
 
 
 def _extract_stage_tag(name: str, idx: int) -> str:
     m = re.match(r"^(?:stage[_-]?)?(\d{1,2}[a-zA-Z]?)[_.-]", name, re.I)
     if m:
         return f"STAGE {m.group(1).upper().zfill(2)}"
-    m2 = re.search(r"[_-](\d{2}[a-zA-Z]?)[_-]", name)
+    m2 = re.search(r"[_-](?:stage[_-]?)?(\d{2}[a-zA-Z]?)[_-]", name, re.I)
     if m2:
         return f"STAGE {m2.group(1).upper()}"
     return f"TASK {idx + 1:02d}"
+
+
+def _clean_summary_line(raw: str) -> str:
+    s = re.sub(r"^[-*•\d.)>\s]+", "", raw.strip())
+    # 清理残缺的粗体标记（如 `核心问题**:` -> `核心问题:`），保留反引号供前端渲染成行内代码胶囊
+    s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+    s = s.replace("**", "").strip()
+    return s
 
 
 def _extract_one_line_task_summary(td: Path) -> str:
@@ -435,15 +492,14 @@ def _extract_one_line_task_summary(td: Path) -> str:
                 continue
             if re.match(r"^[-*]?\s*[A-Z_]{3,}\s*:", s):
                 continue
-            clean = re.sub(r"^[-*•\d.)\s]+", "", s)
-            clean = re.sub(r"\*\*([^*]+)\*\*", r"\1", clean).strip()
+            clean = _clean_summary_line(s)
             if len(clean) >= 8:
-                return clean[:130] + ("…" if len(clean) > 130 else "")
-    return "已登记任务目录，等待立项规格书或脚本产出。"
+                return clean[:135] + ("…" if len(clean) > 135 else "")
+    return "等待立项规格书或脚本产出。"
 
 
 def discover_present_html_files(td: Path, proj_root: Path | None = None) -> list[dict[str, Any]]:
-    """探测任务目录及项目根目录下由 present-html 生成的静态 HTML 汇报/结果文件。"""
+    """探测静态 HTML 汇报文件；proj_root=None 时仅探测当前子任务自身目录（绝不把项目总汇报误标到未启动子任务上）。"""
     found: list[dict[str, Any]] = []
     seen: set[Path] = set()
 
@@ -460,12 +516,11 @@ def discover_present_html_files(td: Path, proj_root: Path | None = None) -> list
             if rp in seen or rp.name.startswith(".") or rp.name == "bio_panel.html":
                 continue
             seen.add(rp)
-            sz_kb = round(rp.stat().st_size / 1024.0, 1)
             found.append({
                 "label": rp.name,
                 "path": str(rp),
                 "uri": file_uri(rp),
-                "size_kb": sz_kb,
+                "size_kb": round(rp.stat().st_size / 1024.0, 1),
                 "scope": scope,
             })
 
@@ -476,17 +531,10 @@ def discover_present_html_files(td: Path, proj_root: Path | None = None) -> list
 
 
 def discover_result_figures(td: Path, inline_limit: int = 3) -> list[dict[str, Any]]:
-    """探测任务产出图表（对前几张 <=900KB 的 PNG/WebP 附带纯白画框内嵌 Base64 预览，零裂图）。"""
     figs: list[dict[str, Any]] = []
     seen: set[Path] = set()
     inlined = 0
-    search_dirs = [
-        td / "figures",
-        td / "results" / "figures",
-        td / "workspace" / "results" / "figures",
-        td / "workspace" / "figures",
-    ]
-    for d in search_dirs:
+    for d in (td / "figures", td / "results" / "figures", td / "workspace" / "results" / "figures", td / "workspace" / "figures"):
         if not d.is_dir():
             continue
         for fp in sorted(d.iterdir()):
@@ -503,8 +551,7 @@ def discover_result_figures(td: Path, inline_limit: int = 3) -> list[dict[str, A
             preview_uri = ""
             if ext in (".png", ".webp") and sz <= 920_000 and inlined < inline_limit:
                 mime = "image/png" if ext == ".png" else "image/webp"
-                b64 = base64.b64encode(rp.read_bytes()).decode("ascii")
-                preview_uri = f"data:{mime};base64,{b64}"
+                preview_uri = f"data:{mime};base64,{base64.b64encode(rp.read_bytes()).decode('ascii')}"
                 inlined += 1
             figs.append({
                 "label": rp.name,
@@ -515,106 +562,6 @@ def discover_result_figures(td: Path, inline_limit: int = 3) -> list[dict[str, A
                 "preview_data_uri": preview_uri,
             })
     return figs[:16]
-
-
-def build_final_code_view(td: Path, watch: dict[str, Any]) -> dict[str, Any]:
-    """提取工程师提交给用户/架构师审核的最终版本代表性执行命令、步骤简要解释与已锁 SHA 脚本列表。"""
-    scripts_dir = td / "scripts"
-    cur_sha, per_file_sha = calc_scripts_sha256(scripts_dir)
-    approved_sha = str(watch.get("approved_sha256") or "")
-    confirmed_sha = str(watch.get("confirmed_combined_sha256") or "")
-    hist = watch.get("code_confirm_history") if isinstance(watch.get("code_confirm_history"), list) else []
-    last_conf = hist[-1] if hist and isinstance(hist[-1], dict) else {}
-    conf_by = str(last_conf.get("by") or "")
-
-    phase = str(watch.get("phase") or "INIT").upper()
-    if approved_sha and (not cur_sha or cur_sha == approved_sha):
-        if "architect" in conf_by:
-            ver_badge = "10m 架构师代审确认 + 异构审码已锁 SHA"
-        else:
-            ver_badge = "用户确认 + 异构审码已锁最终版 SHA"
-    elif confirmed_sha and cur_sha == confirmed_sha:
-        ver_badge = "10m 架构师代审已确认" if "architect" in conf_by else "用户已确认方案"
-    elif phase == "WAITING_CODE_CONFIRM":
-        ver_badge = "待确认最终代码方案"
-    elif cur_sha:
-        ver_badge = "脚本编写/审核中"
-    else:
-        ver_badge = "尚未生成脚本"
-
-    # 1. 提取代表性主入口命令（commands.txt / run.sh / run.py / run.ps1）
-    rep_cmds: list[str] = []
-    entry_source = ""
-    for entry_name in ("commands.txt", "run.sh", "run.py", "run.ps1"):
-        ef = scripts_dir / entry_name
-        if not ef.is_file():
-            continue
-        entry_source = f"scripts/{entry_name}"
-        for raw_ln in read_text_utf8(ef, lossy=True).splitlines():
-            s = raw_ln.strip()
-            if not s or s.startswith("#!"):
-                continue
-            if s.startswith(("set -e", "set -u", "set -o", "export PYTHON", "cd ", "mkdir -p")):
-                continue
-            rep_cmds.append(raw_ln.rstrip())
-            if len(rep_cmds) >= 38:
-                break
-        if rep_cmds:
-            break
-
-    # 2. 提取每个脚本的职责简述与代表性调用（供无 01b_code_walkthrough.md 的历史任务也能清晰展示）
-    script_items: list[dict[str, Any]] = []
-    for fp in list_clean_script_files(scripts_dir):
-        rel = fp.relative_to(scripts_dir).as_posix()
-        txt = read_text_utf8(fp, lossy=True)
-        lines = txt.splitlines()
-        brief_doc = ""
-        m_doc = re.search(r'(?:"""|\'\'\')(.*?)(?:"""|\'\'\')', "\n".join(lines[:25]), re.S)
-        if m_doc:
-            first_doc_ln = next((x.strip() for x in m_doc.group(1).splitlines() if x.strip()), "")
-            brief_doc = first_doc_ln[:140]
-        if not brief_doc:
-            for ln in lines[:18]:
-                ls = ln.strip()
-                if ls.startswith("#") and not ls.startswith("#!"):
-                    cand_c = ls.lstrip("# ").strip()
-                    if len(cand_c) >= 6 and not cand_c.startswith("===="):
-                        brief_doc = cand_c[:140]
-                        break
-        script_items.append({
-            "label": f"scripts/{rel}",
-            "path": str(fp),
-            "uri": file_uri(fp),
-            "lines": len(lines),
-            "sha": (per_file_sha.get(rel) or "")[:10],
-            "summary": brief_doc,
-        })
-
-    # 3. 读取工程师提交给用户/架构师的走查解释（剥离末尾等待提示语，保留清晰解释与代表性代码）
-    wt_file = td / WALKTHROUGH_FILENAME
-    wt_clean = ""
-    if wt_file.is_file():
-        raw_wt = read_text_utf8(wt_file, lossy=True).strip()
-        cleaned_lines = [
-            ln for ln in raw_wt.splitlines()
-            if WALKTHROUGH_WAIT_NOTICE not in ln
-        ]
-        wt_clean = "\n".join(cleaned_lines).strip()[:16000]
-
-    arch_conf_file = td / "state" / "architect_code_confirm.md"
-    arch_note = read_text_utf8(arch_conf_file, lossy=True).strip()[:1500] if arch_conf_file.is_file() else ""
-
-    return {
-        "has_code": bool(script_items or wt_clean),
-        "version_badge": ver_badge,
-        "sha_short": (approved_sha or confirmed_sha or cur_sha)[:12],
-        "confirmed_by": conf_by,
-        "entry_source": entry_source,
-        "representative_commands": "\n".join(rep_cmds),
-        "scripts": script_items,
-        "walkthrough_md": wt_clean,
-        "architect_confirm_note": arch_note,
-    }
 
 
 def _collect_recent_log_tail(td: Path, watch: dict[str, Any]) -> str:
@@ -636,9 +583,9 @@ def _collect_recent_log_tail(td: Path, watch: dict[str, Any]) -> str:
                 if sz > 24_000:
                     fh.seek(sz - 24_000)
                 tail_raw = fh.read().decode("utf-8", errors="replace")
-            denoised = denoise_log_text(tail_raw, max_lines=22).strip()
+            denoised = denoise_log_text(tail_raw, max_lines=20).strip()
             if denoised:
-                chunks.append(f"--- {chosen_log.name} 最新输出 ---\n{denoised}")
+                chunks.append(f"--- {chosen_log.name} ---\n{denoised}")
         except Exception:
             pass
     return "\n\n".join(chunks)
@@ -650,13 +597,14 @@ def build_task_detail_payload(
     proj_root: Path | None = None,
     session_has_co_pi: bool = False,
 ) -> dict[str, Any]:
-    """构建单个任务的代码查看 (`code_view`)、任务状态 (`status_view`) 与结果查看 (`result_view`) 完整数据。"""
     td = td.resolve()
     w = load_watch_state(td)
     phase = str(w.get("phase") or ("SPEC_READY" if (td / "01_spec.md").is_file() else "INIT")).upper()
     tgt = w.get("target") or {}
     rec = w.get("receipt") or {}
     daemon_alive = is_task_daemon_alive(td)
+    handle_id = str(rec.get("job_id") or rec.get("task_id") or rec.get("pid") or "-")
+    bucket, bucket_label, _ = classify_task_status_bucket(phase, daemon_alive, handle_id)
     co_pi_done = detect_co_pi_completed(td, w, session_has_co_pi=session_has_co_pi)
 
     remaining_sec: int | None = None
@@ -683,19 +631,21 @@ def build_task_detail_payload(
     readme_txt = read_text_utf8(readme_file, lossy=True).strip()[:14000] if readme_file.is_file() else ""
     audit_file = td / "02_audit_result.md"
     audit_txt = read_text_utf8(audit_file, lossy=True).strip()[:10000] if audit_file.is_file() else ""
+    esc_file = td / "03_escalation.md"
+    esc_txt = read_text_utf8(esc_file, lossy=True).strip()[:4000] if esc_file.is_file() else ""
 
     spec_file = td / "01_spec.md"
     spec_meta = parse_spec_header(spec_file) if spec_file.is_file() else {}
     pm_file = resolve_project_map_path(td, spec_meta=spec_meta)
-    eff_proj_root = proj_root or (pm_file.parent.resolve() if pm_file.is_file() else td.parent.resolve())
+    _ = proj_root
 
-    present_htmls = discover_present_html_files(td, eff_proj_root)
+    task_htmls = discover_present_html_files(td, None)
     figures = discover_result_figures(td)
     has_results = bool(
-        phase in DONE_PHASES
+        bucket == "completed"
         or readme_txt
         or ("STATUS: PASS" in audit_txt[:200].upper())
-        or any(h["scope"] == "task" for h in present_htmls)
+        or task_htmls
         or figures
     )
 
@@ -705,16 +655,13 @@ def build_task_detail_payload(
         ("01b_code_walkthrough.md", td / WALKTHROUGH_FILENAME),
         ("README.md", readme_file),
         ("02_audit_result.md", audit_file),
-        ("03_escalation.md", td / "03_escalation.md"),
-        ("co_pi_review.md", td / "state" / "co_pi_review.md"),
-        ("data_recon.md", td / "state" / "data_recon.md"),
+        ("03_escalation.md", esc_file),
         ("provenance.json", td / "state" / "provenance.json"),
         ("PROJECT_MAP.md", pm_file),
     ]:
         if cand.is_file():
             files_links.append({"label": label, "path": str(cand), "uri": file_uri(cand)})
 
-    handle_id = str(rec.get("job_id") or rec.get("task_id") or rec.get("pid") or "-")
     backend = str(tgt.get("backend") or rec.get("backend") or "-")
     workspace = str(tgt.get("workspace") or rec.get("workspace_name") or "-")
     compute_node = str((w.get("last_poll") or {}).get("hostname") or rec.get("compute_node") or "-")
@@ -725,6 +672,8 @@ def build_task_detail_payload(
         "name": td.name,
         "summary": _extract_one_line_task_summary(td),
         "phase": phase,
+        "bucket": bucket,
+        "bucket_label": bucket_label,
         "attempt": int(w.get("attempt") or 0),
         "updated_at": str(w.get("updated_at") or ""),
         "daemon_alive": daemon_alive,
@@ -743,13 +692,14 @@ def build_task_detail_payload(
         "walkthrough_text": code_view["walkthrough_md"],
         "brief_text": brief_text,
         "brief_updated_at": brief_mtime,
+        "escalation_text": esc_txt,
         "log_tail": _collect_recent_log_tail(td, w),
         "code_view": code_view,
         "result_view": {
             "ready": has_results,
             "conclusion_md": readme_txt or audit_txt or brief_text,
-            "source_label": "README.md (终审归档报告)" if readme_txt else ("02_audit_result.md" if audit_txt else "Agent 总结"),
-            "present_html_files": present_htmls,
+            "source_label": "README.md" if readme_txt else ("02_audit_result.md" if audit_txt else "状态总结"),
+            "present_html_files": task_htmls,
             "figures": figures,
         },
         "files": files_links,
@@ -758,10 +708,12 @@ def build_task_detail_payload(
 
 def _extract_project_goal_summary(pm_text: str, tasks: list[Path]) -> str:
     if pm_text:
-        lines = [ln.strip() for ln in pm_text.splitlines() if ln.strip()]
         kept: list[str] = []
         in_sec1 = False
-        for ln in lines:
+        for raw in pm_text.splitlines():
+            ln = raw.strip()
+            if not ln:
+                continue
             if ln.startswith("## "):
                 if any(k in ln for k in ("1", "一", "目标", "科学问题", "总览", "Overview")):
                     in_sec1 = True
@@ -770,17 +722,14 @@ def _extract_project_goal_summary(pm_text: str, tasks: list[Path]) -> str:
                     break
             if ln.startswith(("# ", "|", "---", "```", "<!--")):
                 continue
-            clean = re.sub(r"^[-*•>\s]+", "", ln)
-            clean = re.sub(r"\*\*([^*]+)\*\*", r"\1", clean).strip()
+            clean = _clean_summary_line(ln)
             if len(clean) >= 8:
                 kept.append(clean)
                 if len(kept) >= 3:
                     break
         if kept:
             return " ".join(kept)[:360]
-    if tasks:
-        return _extract_one_line_task_summary(tasks[0])
-    return ""
+    return _extract_one_line_task_summary(tasks[0]) if tasks else ""
 
 
 def build_panel_snapshot(
@@ -790,33 +739,30 @@ def build_panel_snapshot(
     conversation_id: str | None = None,
     meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """构建严格绑定到当前会话的完整面板快照（架构 + 服务器运行贴纸 + 总-分全局地图 + 代码/状态/结果三视图）。"""
     _ = data_dir
     eff_cid = resolve_session_conversation_id(
         explicit_cid=conversation_id,
         meta=meta,
         selected_task_dir=selected_task_dir,
     )
-    tasks, proj_roots, session_has_co_pi = discover_session_tasks(
+    tasks, proj_root, session_has_co_pi = discover_session_tasks(
         conversation_id=eff_cid,
         hint_task_dir=selected_task_dir,
     )
 
     pm_file: Path | None = None
-    for pr in proj_roots:
-        if (pr / "PROJECT_MAP.md").is_file():
-            pm_file = (pr / "PROJECT_MAP.md").resolve()
-            break
-    if pm_file is None and tasks:
+    if proj_root and (proj_root / "PROJECT_MAP.md").is_file():
+        pm_file = (proj_root / "PROJECT_MAP.md").resolve()
+    elif tasks:
         cand_pm = resolve_project_map_path(tasks[0])
         if cand_pm.is_file():
             pm_file = cand_pm.resolve()
-
-    proj_root = pm_file.parent if pm_file is not None else (proj_roots[0] if proj_roots else (tasks[0].parent if tasks else None))
+            proj_root = pm_file.parent.resolve()
     pm_text = read_text_utf8(pm_file, lossy=True).strip()[:12000] if (pm_file and pm_file.is_file()) else ""
 
-    items: list[dict[str, Any]] = []
-    running_items: list[dict[str, Any]] = []
+    raw_items: list[tuple[tuple[int, int, str], dict[str, Any], Path]] = []
+    server_running_dirs: list[Path] = []
+
     for idx, td in enumerate(tasks):
         w = load_watch_state(td)
         phase = str(w.get("phase") or ("SPEC_READY" if (td / "01_spec.md").is_file() else "INIT")).upper()
@@ -824,15 +770,17 @@ def build_panel_snapshot(
         rec = w.get("receipt") or {}
         alive = is_task_daemon_alive(td)
         hid = str(rec.get("job_id") or rec.get("task_id") or rec.get("pid") or "-")
-        is_srv_running = phase in RUNNING_PHASES or (alive and hid != "-" and phase not in DONE_PHASES)
+        bucket, bucket_label, rank = classify_task_status_bucket(phase, alive, hid)
+        is_srv_running = phase in SERVER_EXEC_PHASES or (alive and hid != "-" and bucket == "running")
+        if is_srv_running:
+            server_running_dirs.append(td)
+
         co_pi_ok = detect_co_pi_completed(td, w, session_has_co_pi=session_has_co_pi)
-        p_htmls = discover_present_html_files(td, proj_root)
-        has_res = bool(
-            phase in DONE_PHASES
-            or (td / "README.md").is_file()
-            or any(h["scope"] == "task" for h in p_htmls)
-        )
+        own_htmls = discover_present_html_files(td, None)
+        has_res = bool(bucket == "completed" or (td / "README.md").is_file() or own_htmls)
         has_code = bool(list_clean_script_files(td / "scripts") or (td / WALKTHROUGH_FILENAME).is_file())
+        st_num, st_key = _stage_order_tuple(td.name)
+
         row = {
             "task_dir": str(td),
             "name": td.name,
@@ -840,6 +788,8 @@ def build_panel_snapshot(
             "project": proj_root.name if proj_root else td.parent.name,
             "summary": _extract_one_line_task_summary(td),
             "phase": phase,
+            "bucket": bucket,
+            "bucket_label": bucket_label,
             "attempt": int(w.get("attempt") or 0),
             "backend": str(tgt.get("backend") or rec.get("backend") or "-"),
             "workspace": str(tgt.get("workspace") or rec.get("workspace_name") or "-"),
@@ -850,22 +800,24 @@ def build_panel_snapshot(
             "updated_at": str(w.get("updated_at") or ""),
             "has_code": has_code,
             "has_results": has_res,
-            "present_html_count": len(p_htmls),
+            "present_html_count": len(own_htmls),
             "waiting_confirm": phase == "WAITING_CODE_CONFIRM",
         }
-        items.append(row)
-        if is_srv_running:
-            running_items.append(row)
+        raw_items.append(((rank, st_num, st_key), row, td))
+
+    # 严格按要求排序：正在运行(0) -> 未启动(1) -> 已完成(2) -> 错误(3)
+    raw_items.sort(key=lambda x: x[0])
+    items = [x[1] for x in raw_items]
+    ordered_paths = [x[2] for x in raw_items]
 
     chosen: Path | None = None
     if selected_task_dir:
         cand = Path(selected_task_dir).expanduser()
-        if cand.exists() and cand.resolve() in tasks:
+        if cand.exists() and cand.resolve() in ordered_paths:
             chosen = cand.resolve()
-    if chosen is None and tasks:
+    if chosen is None and ordered_paths:
         waiting = next((Path(it["task_dir"]) for it in items if it["waiting_confirm"]), None)
-        running_first = Path(running_items[0]["task_dir"]) if running_items else None
-        chosen = waiting or running_first or tasks[-1]
+        chosen = waiting or ordered_paths[0]
 
     chosen_watch = load_watch_state(chosen) if chosen is not None else {}
     detail = (
@@ -874,49 +826,83 @@ def build_panel_snapshot(
         else None
     )
 
-    if running_items:
-        r0 = running_items[0]
-        ws_lbl = r0["workspace"] if r0["workspace"] not in ("-", "local") else ("本地进程" if r0["backend"] == "local" else "远程集群")
-        hid_lbl = f" #{r0['handle_id']}" if r0["handle_id"] != "-" else ""
-        srv_activity = {
-            "is_running": True,
-            "running_count": len(running_items),
-            "target_task_dir": r0["task_dir"],
-            "target_task_name": r0["name"],
-            "backend": r0["backend"],
-            "workspace": r0["workspace"],
-            "handle_id": r0["handle_id"],
-            "badge": f"正在运行 · {ws_lbl}{hid_lbl}",
-            "hint": f"点击跳转到 {r0['name']} 任务状态",
-        }
-    else:
-        srv_activity = {
-            "is_running": False,
-            "running_count": 0,
-            "target_task_dir": str(chosen) if chosen else "",
-            "target_task_name": chosen.name if chosen else "",
-            "backend": detail["backend"] if detail else "-",
-            "workspace": detail["workspace"] if detail else "-",
-            "handle_id": detail["handle_id"] if detail else "-",
-            "badge": f"{detail['workspace']} · 空闲/已完结" if (detail and detail["workspace"] != "-") else "计算服务器待命",
-            "hint": "点击查看当前任务运行状态",
-        }
+    # 总览三视图数据（聚焦全部正在运行的任务；无正在运行任务时回退汇总已启动/已完成任务）
+    running_paths = [Path(it["task_dir"]) for it in items if it["bucket"] == "running"]
+    focus_for_active = running_paths if running_paths else ordered_paths[:6]
+    ov_code_list = [build_final_code_view(p, load_watch_state(p)) for p in focus_for_active]
+    ov_status_list = []
+    for p in focus_for_active:
+        pw = load_watch_state(p)
+        ptgt = pw.get("target") or {}
+        prec = pw.get("receipt") or {}
+        ov_status_list.append({
+            "task_dir": str(p),
+            "name": p.name,
+            "phase": str(pw.get("phase") or "INIT").upper(),
+            "attempt": int(pw.get("attempt") or 0),
+            "backend": str(ptgt.get("backend") or prec.get("backend") or "-"),
+            "workspace": str(ptgt.get("workspace") or prec.get("workspace_name") or "-"),
+            "handle_id": str(prec.get("job_id") or prec.get("task_id") or prec.get("pid") or "-"),
+            "compute_node": str((pw.get("last_poll") or {}).get("hostname") or prec.get("compute_node") or "-"),
+            "log_tail": _collect_recent_log_tail(p, pw),
+        })
+
+    ov_brief_text = ""
+    ov_brief_mtime = ""
+    ov_brief_candidates = [
+        *([proj_root / ".lrw_overview_brief.md"] if proj_root else []),
+        *([p / "state" / "overview_brief.md" for p in focus_for_active]),
+    ]
+    for obf in ov_brief_candidates:
+        if obf.is_file():
+            ov_brief_text = read_text_utf8(obf, lossy=True).strip()[:14000]
+            ov_brief_mtime = dt.datetime.fromtimestamp(obf.stat().st_mtime).astimezone().isoformat(timespec="seconds")
+            break
 
     proj_htmls = discover_present_html_files(proj_root, None) if (proj_root and proj_root.is_dir()) else []
+    completed_summaries: list[dict[str, str]] = []
+    for p in ordered_paths:
+        rf = p / "README.md"
+        if rf.is_file():
+            completed_summaries.append({
+                "name": p.name,
+                "excerpt": "\n".join(read_text_utf8(rf, lossy=True).strip().splitlines()[:32]),
+                "uri": file_uri(rf),
+                "path": str(rf),
+            })
+
+    # 服务器贴纸（不暴露冗余任务名与具体作业 ID，点击后：多任务运行跳总览状态，单任务运行跳该任务状态）
+    srv_activity = {
+        "is_running": bool(server_running_dirs),
+        "running_count": len(server_running_dirs),
+        "jump_scope": "overview" if len(server_running_dirs) > 1 else "task",
+        "target_task_dir": str(server_running_dirs[0]) if server_running_dirs else (str(chosen) if chosen else ""),
+    }
+
     overview = {
         "project_name": proj_root.name if proj_root else "当前会话项目",
         "project_root": str(proj_root) if proj_root else "",
-        "scientific_goal": _extract_project_goal_summary(pm_text, tasks),
+        "scientific_goal": _extract_project_goal_summary(pm_text, ordered_paths),
         "project_map_path": str(pm_file) if pm_file else "",
         "project_map_uri": file_uri(pm_file) if pm_file else "",
         "project_map_text": pm_text,
         "present_html_files": proj_htmls,
         "counts": {
             "total": len(items),
-            "completed": sum(1 for it in items if it["phase"] in DONE_PHASES),
-            "running": len(running_items),
+            "running": sum(1 for it in items if it["bucket"] == "running"),
+            "not_started": sum(1 for it in items if it["bucket"] == "not_started"),
+            "completed": sum(1 for it in items if it["bucket"] == "completed"),
+            "error": sum(1 for it in items if it["bucket"] == "error"),
             "waiting_confirm": sum(1 for it in items if it["waiting_confirm"]),
-            "attention": sum(1 for it in items if it["phase"] in ATTN_PHASES),
+        },
+        "views": {
+            "is_running_only": bool(running_paths),
+            "focus_count": len(focus_for_active),
+            "code_items": ov_code_list,
+            "status_items": ov_status_list,
+            "brief_text": ov_brief_text,
+            "brief_updated_at": ov_brief_mtime,
+            "completed_results": completed_summaries,
         },
     }
 

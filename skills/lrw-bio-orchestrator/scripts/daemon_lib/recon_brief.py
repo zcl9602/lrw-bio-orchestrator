@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import gzip
 import re
 import shlex
@@ -148,15 +149,71 @@ def collect_local_recon_prescan(paths: list[str], base_dir: Path) -> str:
     return "\n".join(out)
 
 
+def collect_remote_readonly_file_api_snapshot(
+    bridge: LrwMcpBridge,
+    ws_info: dict[str, Any],
+    rel_paths: list[str],
+) -> str:
+    """使用 lrworkspace 原生只读文件 API (workspace_search_files + workspace_read_file) 探查远端目录与表头，100% 兼容 submit-only 集群。"""
+    ws_id = str(ws_info["workspace_id"])
+    lines: list[str] = [f"=== 远端工作区 ({ws_info.get('name')}) 只读文件快照 ==="]
+    previewed = 0
+    for rel in rel_paths[:6]:
+        clean_rel = str(rel or "").replace("\\", "/").strip("/")
+        if not clean_rel:
+            continue
+        try:
+            sf = bridge.call_tool(
+                "workspace_search_files",
+                {
+                    "workspace_id": ws_id,
+                    "root": "work",
+                    "relative_path": clean_rel,
+                    "max_results": 40,
+                    "timeout_sec": 35,
+                },
+            )
+            entries = sf.get("files") or sf.get("entries") or sf.get("matches") or []
+            if not entries:
+                lines.append(f"[EMPTY_OR_NOT_YET_CREATED] {clean_rel}")
+                continue
+            lines.append(f"[DIR] {clean_rel} (共检出 {len(entries)} 项)")
+            for it in entries[:30]:
+                if isinstance(it, dict):
+                    rp = str(it.get("relative_path") or it.get("path") or it.get("name") or "")
+                    sz = it.get("size_bytes") if it.get("size_bytes") is not None else it.get("size")
+                    lines.append(f"  - {rp}" + (f" ({sz} bytes)" if sz is not None else ""))
+                else:
+                    rp = str(it)
+                    lines.append(f"  - {rp}")
+                low_p = rp.lower()
+                if previewed < 6 and low_p.endswith((".tsv", ".csv", ".txt", ".md", ".json", ".log", ".err", ".out", ".stats")):
+                    full_rel = rp if rp.startswith(clean_rel) else f"{clean_rel}/{Path(rp).name}"
+                    try:
+                        rf = bridge.call_tool(
+                            "workspace_read_file",
+                            {"workspace_id": ws_id, "root": "work", "relative_path": full_rel.strip("/"), "timeout_sec": 25},
+                        )
+                        content = str(rf.get("content") or "").strip()
+                        if content:
+                            previewed += 1
+                            snippet = content.splitlines()[-12:] if low_p.endswith((".log", ".err", ".out")) else content.splitlines()[:6]
+                            lines.extend(f"      | {ln[:200]}" for ln in snippet)
+                    except Exception:
+                        pass
+        except Exception as exc:
+            lines.append(f"[SKIP {clean_rel}] {exc}")
+    return "\n".join(lines)
+
+
 def collect_remote_recon_prescan(bridge: LrwMcpBridge, ws_info: dict[str, Any], paths: list[str]) -> str:
-    """远程 lrworkspace 零 Token 只读预扫描（复用守护进程已登录的 LrwMcpBridge，免无头子进程重复登录）。"""
+    """远程 lrworkspace 零 Token 只读预扫描（无任何写临时文件或 rm 操作；submit-only 受限时自动回退原生文件 API）。"""
     ws_id = str(ws_info["workspace_id"])
     work_root = str(ws_info.get("remote_work_dir") or ".").rstrip("/")
     targets = paths[:10] if paths else [work_root]
     quoted = " ".join(shlex.quote(t) for t in targets)
     script = (
         f"cd {shlex.quote(work_root)} 2>/dev/null || true\n"
-        "_p_cnt=0\n"
         f"for tgt in {quoted}; do\n"
         '  if [ ! -e "$tgt" ]; then echo "[MISSING] $tgt"; continue; fi\n'
         '  if [ -f "$tgt" ]; then\n'
@@ -167,30 +224,27 @@ def collect_remote_recon_prescan(bridge: LrwMcpBridge, ws_info: dict[str, Any], 
         '    esac\n'
         '  elif [ -d "$tgt" ]; then\n'
         '    echo "[DIR] $tgt"\n'
-        '    find "$tgt" -maxdepth 3 -not -path "*/.*" -type f 2>/dev/null | sort | head -n 60 > /tmp/._lrw_recon_$$.lst || true\n'
-        '    while IFS= read -r f; do\n'
+        '    find "$tgt" -maxdepth 3 -not -path "*/.*" -type f 2>/dev/null | sort | head -n 50 | while IFS= read -r f; do\n'
         '      [ -z "$f" ] && continue\n'
         '      ls -lh "$f" 2>/dev/null\n'
-        '      if [ "$_p_cnt" -lt 15 ]; then\n'
-        '        case "$f" in\n'
-        '          *.tsv.gz|*.csv.gz|*.txt.gz|*.gtf.gz|*.gff*.gz|*.bed.gz|*.vcf.gz)\n'
-        '            _p_cnt=$((_p_cnt+1)); gzip -dc "$f" 2>/dev/null | head -n 5 | cut -c 1-220 | sed "s/^/    | /" ;;\n'
-        '          *.tsv|*.csv|*.txt|*.gtf|*.gff*|*.bed|*.vcf|*.fai)\n'
-        '            _p_cnt=$((_p_cnt+1)); head -n 5 "$f" 2>/dev/null | cut -c 1-220 | sed "s/^/    | /" ;;\n'
-        '        esac\n'
-        '      fi\n'
-        '    done < /tmp/._lrw_recon_$$.lst\n'
-        '    rm -f /tmp/._lrw_recon_$$.lst\n'
+        '    done\n'
         '  fi\n'
         "done\n"
     )
-    res = bridge.call_tool(
-        "workspace_run",
-        {"workspace_id": ws_id, "command": script, "force": "direct", "background": False, "timeout_sec": 90},
-    )
-    out = str((res.get("result") or {}).get("stdout") or res.get("stdout") or "").strip()
-    err = str((res.get("result") or {}).get("stderr") or res.get("stderr") or "").strip()
-    return f"=== 远端工作区 ({ws_info.get('name')}) 零 Token 预扫描 ===\n{out}" + (f"\n[STDERR]\n{err[:600]}" if err else "")
+    try:
+        res = bridge.call_tool(
+            "workspace_run",
+            {"workspace_id": ws_id, "command": script, "force": "direct", "background": False, "timeout_sec": 90},
+        )
+        out = str((res.get("result") or {}).get("stdout") or res.get("stdout") or "").strip()
+        err = str((res.get("result") or {}).get("stderr") or res.get("stderr") or "").strip()
+        return f"=== 远端工作区 ({ws_info.get('name')}) 零 Token 预扫描 ===\n{out}" + (f"\n[STDERR]\n{err[:600]}" if err else "")
+    except Exception:
+        rel_targets = [
+            (t[len(work_root):].strip("/") if work_root != "." and t.startswith(work_root) else t.strip("/"))
+            for t in targets
+        ]
+        return collect_remote_readonly_file_api_snapshot(bridge, ws_info, rel_targets)
 
 
 def is_safe_readonly_recon_sh(cmd: str) -> bool:
@@ -386,11 +440,95 @@ def cmd_recon(args: argparse.Namespace) -> None:
         )
 
 
+def probe_live_task_snapshot(
+    task_dir: Path,
+    watch: dict[str, Any],
+    target: dict[str, Any],
+    *,
+    mcp_bin: str | None = None,
+    allow_login: bool = False,
+    bridge: LrwMcpBridge | None = None,
+) -> str:
+    """实时连上本地或远程服务器（兼容 submit-only 集群）拉取正在运行/已跑完任务的调度状态、日志尾部与产出目录快照。"""
+    rec = watch.get("receipt")
+    if not isinstance(rec, dict) or not rec:
+        return ""
+    if rec.get("backend") == "local":
+        snap = query_local_job_once(rec, tail_lines=25)
+        work_p = Path(str(rec.get("work_dir") or (task_dir / target["work_subdir"])))
+        res_preview = collect_local_recon_prescan([str(work_p / "results")], work_p) if (work_p / "results").is_dir() else ""
+        return (
+            f"status={snap.get('status')} | exit={snap.get('exit_code')}\n"
+            f"STDOUT:\n{snap.get('stdout_tail','')}\nSTDERR:\n{snap.get('stderr_tail','')}\n{res_preview[:2500]}"
+        )
+
+    if rec.get("backend") != "lrw" or not discover_lrw_mcp_binary(mcp_bin):
+        return ""
+
+    def _query_with_bridge(br: LrwMcpBridge) -> str:
+        ws_key = str(rec.get("workspace_id") or rec.get("workspace_name") or target.get("workspace") or "")
+        ws_info = br.ensure_workspace_ready(ws_key, allow_login_popup=allow_login)
+        ws_id = str(ws_info["workspace_id"])
+        rec_eff = {**rec, "workspace_id": ws_id}
+        parts: list[str] = []
+        try:
+            snap = query_lrw_job_once(br, rec_eff, tail_lines=25)
+            # 同步把最新轮询状态落回 job_watch.json，供面板实时展示
+            watch["last_poll"] = {
+                "checked_at": now_iso(),
+                "status": snap.get("status"),
+                "hostname": snap.get("hostname"),
+                "signatures": snap.get("signatures", []),
+            }
+            save_watch_state(task_dir, watch)
+            parts.append(
+                f"remote_status={snap.get('status')} | done={snap.get('done')} | exit={snap.get('exit_code')} | "
+                f"job_or_task={rec.get('job_id') or rec.get('task_id')}"
+            )
+            if snap.get("stdout_tail"):
+                parts.append(f"REMOTE_STDOUT_TAIL:\n{snap['stdout_tail']}")
+            if snap.get("stderr_tail"):
+                parts.append(f"REMOTE_STDERR_TAIL:\n{snap['stderr_tail']}")
+        except Exception as exc:
+            parts.append(f"(作业状态查询异常: {exc})")
+
+        if rec.get("job_id"):
+            try:
+                sl_st = br.call_tool("workspace_slurm_status", {"workspace_id": ws_id, "job_id": str(rec["job_id"])})
+                st_txt = json.dumps(sl_st, ensure_ascii=False)[:1500] if isinstance(sl_st, dict) else str(sl_st)[:1500]
+                if st_txt:
+                    parts.append(f"SCHEDULER_DETAIL:\n{st_txt}")
+            except Exception:
+                pass
+
+        rel_work = str(rec.get("rel_work_dir") or target.get("work_subdir") or "").strip("/")
+        probe_rels = [p for p in (f"{rel_work}/results" if rel_work else "", f"{rel_work}/logs" if rel_work else "") if p]
+        run_rel = str(rec.get("run_relative") or "").strip("/")
+        if run_rel:
+            probe_rels.append(f"{run_rel}/array.0001")
+        if probe_rels:
+            try:
+                parts.append(collect_remote_readonly_file_api_snapshot(br, ws_info, probe_rels)[:2800])
+            except Exception as exc:
+                parts.append(f"(远端产出文件枚举跳过: {exc})")
+        return "\n".join(parts)
+
+    try:
+        if bridge is not None:
+            return _query_with_bridge(bridge)
+        with LrwMcpBridge(mcp_bin) as br:
+            return _query_with_bridge(br)
+    except Exception as exc:
+        return f"(实时远端连接未就绪: {exc})"
+
+
 def cmd_brief(args: argparse.Namespace) -> None:
     """
-    CLI 子命令：用独立轻量单轮 Helium Low 读取项目地图、已产出结果表与当前日志，输出人话版 Agent 结果总结
-    （耗费仅 ~3k tokens，彻底替代在 10 万+ 上下文主对话或 /btw 中高价追问）。
+    CLI 子命令：连上本地/远程服务器探查实时作业与产出文件，用单轮 Helium Low 生成简洁状态总结。
     """
+    import json as _json  # local alias safe
+
+    _ = _json
     task_dir = Path(args.task_dir).resolve()
     prompts_dir = resolve_dir_default(args.prompts_dir, "prompts")
     watch = load_watch_state(task_dir)
@@ -406,24 +544,13 @@ def cmd_brief(args: argparse.Namespace) -> None:
     audit_txt = read_text_utf8(task_dir / "02_audit_result.md", lossy=True)[:3000] if (task_dir / "02_audit_result.md").is_file() else ""
     probe_txt = read_text_utf8(task_dir / "state" / "probe_summary.txt", lossy=True)[:4000] if (task_dir / "state" / "probe_summary.txt").is_file() else ""
 
-    live_block = ""
-    rec = watch.get("receipt")
-    if isinstance(rec, dict) and rec:
-        if rec.get("backend") == "local":
-            snap = query_local_job_once(rec, tail_lines=25)
-            work_p = Path(str(rec.get("work_dir") or (task_dir / target["work_subdir"])))
-            res_preview = collect_local_recon_prescan([str(work_p / "results")], work_p) if (work_p / "results").is_dir() else ""
-            live_block = f"status={snap.get('status')} | exit={snap.get('exit_code')}\nSTDOUT:\n{snap.get('stdout_tail','')}\nSTDERR:\n{snap.get('stderr_tail','')}\n{res_preview[:2500]}"
-        elif rec.get("backend") == "lrw" and discover_lrw_mcp_binary(args.mcp_bin):
-            try:
-                with LrwMcpBridge(args.mcp_bin) as bridge:
-                    ws_info = bridge.ensure_workspace_ready(str(rec["workspace_id"]), allow_login_popup=not getattr(args, "no_login", False))
-                    snap = query_lrw_job_once(bridge, rec, tail_lines=25)
-                    rel_res = f"{str(rec.get('rel_work_dir') or '').strip('/')}/results"
-                    res_preview = collect_remote_recon_prescan(bridge, ws_info, [rel_res]) if rel_res.strip("/") != "results" else ""
-                    live_block = f"status={snap.get('status')} | exit={snap.get('exit_code')}\nSTDOUT:\n{snap.get('stdout_tail','')}\nSTDERR:\n{snap.get('stderr_tail','')}\n{res_preview[:2500]}"
-            except Exception as exc:
-                live_block = f"(实时远端快照跳过: {exc})"
+    live_block = probe_live_task_snapshot(
+        task_dir,
+        watch,
+        target,
+        mcp_bin=args.mcp_bin,
+        allow_login=not getattr(args, "no_login", False),
+    )
 
     focus_q = str(getattr(args, "question", "") or "").strip()
     out_file = task_dir / LATEST_BRIEF_REL
@@ -431,17 +558,17 @@ def cmd_brief(args: argparse.Namespace) -> None:
     out_file.unlink(missing_ok=True)
 
     prompt = (
-        "请用平实直白的中文，在 12～20 行内总结当前项目与本任务的**实质分析结果与关键发现**（不要罗列机械的流水账进度条）：\n"
-        "1. **目前已产出的实质结果与核心数值**：直接基于下方已归档结论、探针表头抽样或中间产出文件讲清楚已经算出了什么、说明了什么生物学现象（严格区分`[已验收结果]`与`[运行中阶段产出]`，严禁编造未出现的数字）；\n"
-        "2. **当前所处环节与异常风险**：一句话说明目前卡点或正在计算的步骤，是否有报错/数据异常；\n"
-        + (f"3. **针对用户关注问题**：{focus_q}\n" if focus_q else "")
+        "请用平实直白的中文，在 10～18 行内总结当前任务的**服务器实时运行进展与目前已产出的实质结果**：\n"
+        "1. **当前远程/本地运行状态**：基于下方实时服务器调度状态、日志尾部与远端目录文件快照，直接说明任务跑到了哪一步、子任务/节点进展与是否有异常报错；\n"
+        "2. **已产出的实质结果或关键数值**：区分 `[已验收结果]` 与 `[运行中阶段产出]`，严禁编造快照中未出现的数字；\n"
+        + (f"3. **针对用户提问**：{focus_q}\n" if focus_q else "")
         + "（严禁调用任何工具重复读盘，直接基于下方快照作答。）\n\n"
         + (f"{pm_txt}\n\n" if pm_txt else "")
         + f"=== 当前任务状态 ===\nphase={watch.get('phase')} | attempt={watch.get('attempt', 0)}\n\n"
         + (f"=== 01_spec.md 摘要 ===\n{spec_txt}\n\n" if spec_txt else "")
         + (f"=== README.md / 02_audit_result.md ===\n{readme_txt or audit_txt}\n\n" if (readme_txt or audit_txt) else "")
         + (f"=== probe_summary.txt ===\n{probe_txt}\n\n" if probe_txt else "")
-        + (f"=== 实时产出与日志快照 ===\n{live_block}" if live_block else "")
+        + (f"=== 服务器实时运行与产出快照 ===\n{live_block}" if live_block else "")
     )
     raw = run_agy_agent(
         role="result_briefer",
@@ -457,4 +584,4 @@ def cmd_brief(args: argparse.Namespace) -> None:
     summary = read_text_utf8(out_file, lossy=True).strip() if out_file.is_file() else (raw or "").strip()
     if summary and not out_file.is_file():
         write_text_utf8_lf(out_file, summary + "\n")
-    print(f"\n================ Agent 结果总结 ({task_dir.name}) ================\n{summary}\n" + "=" * 60, flush=True)
+    print(f"\n================ 状态总结 ({task_dir.name}) ================\n{summary}\n" + "=" * 60, flush=True)
