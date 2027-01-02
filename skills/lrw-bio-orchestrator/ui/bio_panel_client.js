@@ -42,6 +42,7 @@ let state = {
   inspectedAgentKey: "architect",
   agentPaneMode: "output", // "output" | "model" (default click shows role output)
   mapFilter: "all", // "all" | "running" | "not_started" | "completed" | "error"
+  resultFilter: "all", // "all" | "running" | "not_started" | "completed" | "error"
   editScope: "global", // "global" | "task"
   busyBrief: false,
   busyConfirm: false,
@@ -464,6 +465,7 @@ async function bindToCandidateSession(cid) {
   state.agentLockedCid = false;
   state.showProjectPicker = false;
   state.mapFilter = "all";
+  state.resultFilter = "all";
   state.filePreview = null;
   state.notice = "";
   await persistSessionBinding(cid, false);
@@ -699,7 +701,7 @@ function renderArchitectureCanvas() {
     .join("\n");
 
   const serverCardSvg = `
-    <g class="arch-node arch-srv ${isSrvRunning ? "arch-srv-on" : ""}" id="svg-server-node" tabindex="0" role="button" aria-label="计算服务器（点击查看运行状态）">
+    <g class="arch-node arch-srv ${isSrvRunning ? "arch-srv-on" : ""}" id="svg-server-node" tabindex="0" role="button" aria-label="计算服务器（点击进入全局地图查看正在运行任务）">
       ${isSrvRunning ? `<rect x="${srvBox.x - 2.5}" y="${srvBox.y - 2.5}" width="${srvBox.w + 5}" height="${srvBox.h + 5}" rx="14" class="arch-halo-run" />` : `<rect x="${srvBox.x}" y="${srvBox.y + 2}" width="${srvBox.w}" height="${srvBox.h}" rx="12" class="arch-shadow" />`}
       <rect x="${srvBox.x}" y="${srvBox.y}" width="${srvBox.w}" height="${srvBox.h}" rx="12" class="arch-card ${isSrvRunning ? "arch-card-run" : ""}" />
       <rect x="${srvBox.x + 1}" y="${srvBox.y + 12}" width="4" height="${srvBox.h - 24}" rx="2" fill="${isSrvRunning ? "#10B981" : "#64748B"}" />
@@ -707,7 +709,7 @@ function renderArchitectureCanvas() {
       ${renderArchBadgeSvg("server", srvBox.x + 14, srvBox.y + 24, isSrvRunning)}
       <text x="${srvBox.x + 63}" y="${srvBox.y + 34}" class="arch-title">计算服务器</text>
       <rect x="${srvBox.x + 62}" y="${srvBox.y + 47}" width="${srvBox.w - 76}" height="25" rx="6.5" class="arch-pill ${isSrvRunning ? "arch-pill-run" : ""}" />
-      <text x="${srvBox.x + 72}" y="${srvBox.y + 63.5}" class="arch-badge ${isSrvRunning ? "arch-badge-run" : ""}">${isSrvRunning ? "正在运行 · 点击查看 ↗" : "待命 · 点击查看状态"}</text>
+      <text x="${srvBox.x + 72}" y="${srvBox.y + 63.5}" class="arch-badge ${isSrvRunning ? "arch-badge-run" : ""}">${isSrvRunning ? "正在运行 · 点击查看 ↗" : "待命 · 查看运行任务"}</text>
     </g>
   `;
 
@@ -1392,13 +1394,54 @@ function renderHtmlReportSection(htmlFiles) {
   `;
 }
 
+function renderResultCategoryNav() {
+  if (!state.tasks.length) return "";
+  const ov = state.overview || {};
+  const counts = ov.counts || { total: state.tasks.length, running: 0, not_started: 0, completed: 0, error: 0 };
+  const isOv = state.viewScope === "overview";
+  const rf = state.resultFilter;
+  const filteredTasks = rf === "all" ? state.tasks : state.tasks.filter((t) => t.bucket === rf);
+
+  const taskChips = filteredTasks.length
+    ? `<div class="ins-task-bar" style="margin:8px 0 0;padding-bottom:0;border-bottom:none;">
+        <span class="muted-xs">${rf === "all" ? "选择任务：" : `${bucketMeta(rf).label}：`}</span>
+        ${filteredTasks
+          .map((t) => {
+            const isSel = !isOv && state.selected?.task_dir === t.task_dir;
+            return `<button type="button" class="task-mini-pill ${isSel ? "task-mini-on" : ""}" data-res-task="${esc(t.task_dir)}">${esc(t.name)}${t.has_results ? " ✓" : ""}</button>`;
+          })
+          .join("")}
+      </div>`
+    : `<div class="muted-xs" style="margin-top:7px;">当前没有「${esc(bucketMeta(rf).label)}」状态的任务。</div>`;
+
+  return `
+    <section class="card" style="padding:10px 12px;">
+      <div class="kpi-row" role="group" aria-label="结果查看分类筛选" style="margin-bottom:0;">
+        <button type="button" class="kpi-pill kpi-ov ${isOv ? "kpi-pill-on" : ""}" data-res-scope="overview" aria-pressed="${isOv}">项目总览</button>
+        <button type="button" class="kpi-pill kpi-run ${!isOv && rf === "running" ? "kpi-pill-on" : ""}" data-res-filter="running" aria-pressed="${!isOv && rf === "running"}">正在运行 <strong>${counts.running}</strong></button>
+        <button type="button" class="kpi-pill kpi-idle ${!isOv && rf === "not_started" ? "kpi-pill-on" : ""}" data-res-filter="not_started" aria-pressed="${!isOv && rf === "not_started"}">未启动 <strong>${counts.not_started}</strong></button>
+        <button type="button" class="kpi-pill kpi-ok ${!isOv && rf === "completed" ? "kpi-pill-on" : ""}" data-res-filter="completed" aria-pressed="${!isOv && rf === "completed"}">已完成 <strong>${counts.completed}</strong></button>
+        <button type="button" class="kpi-pill ${counts.error || (!isOv && rf === "error") ? "kpi-err" : ""} ${!isOv && rf === "error" ? "kpi-pill-on" : ""}" data-res-filter="error" aria-pressed="${!isOv && rf === "error"}">错误 <strong>${counts.error}</strong></button>
+        ${
+          isOv || rf !== "all"
+            ? `<button type="button" class="kpi-pill kpi-reset" data-res-filter="all">全部 ${state.tasks.length}${!isOv && rf !== "all" ? " ✕" : ""}</button>`
+            : ""
+        }
+      </div>
+      ${taskChips}
+    </section>
+  `;
+}
+
 function renderResultViewTab() {
+  const navBar = renderResultCategoryNav();
+
   if (state.viewScope === "overview") {
     const ov = state.overview || {};
     const htmls = ov.present_html_files || [];
     const comp = ov.views?.completed_results || [];
     return `
-      ${renderTargetHeaderBar()}
+      ${navBar}
       ${renderInlineFilePreviewCard()}
       ${renderHtmlReportSection(htmls)}
       ${
@@ -1415,14 +1458,26 @@ function renderResultViewTab() {
               </section>`
               )
               .join("")
-          : `<section class="card"><p class="muted">当前正在运行的任务尚未进入终审归档；你可在上方打开项目已有 HTML 汇报，或切至「任务状态」查看实时运行进展。</p></section>`
+          : `<section class="card"><p class="muted">当前项目暂无已归档的子任务结论；你可在上方切换任意状态分类查看具体子任务，或打开项目已有 HTML 汇报。</p></section>`
       }
+    `;
+  }
+
+  if (state.resultFilter !== "all" && !state.tasks.some((t) => t.bucket === state.resultFilter)) {
+    return `
+      ${navBar}
+      <section class="card empty-card">
+        <div class="muted">当前没有「${esc(bucketMeta(state.resultFilter).label)}」状态的任务。</div>
+        <div style="margin-top:8px;">
+          <button type="button" class="btn-xs" data-res-filter="all">显示全部任务 (${state.tasks.length})</button>
+        </div>
+      </section>
     `;
   }
 
   const sel = state.selected;
   if (!sel) {
-    return `<div class="card"><p class="muted">请先在「全局地图」选择一个任务。</p></div>`;
+    return `${navBar}<div class="card"><p class="muted">当前会话暂无可查看结果的任务。</p></div>`;
   }
   const rv = sel.result_view || {};
   const htmlFiles = rv.present_html_files || [];
@@ -1431,9 +1486,9 @@ function renderResultViewTab() {
   if (!rv.ready) {
     const bmeta = bucketMeta(sel.bucket);
     return `
-      ${renderTargetHeaderBar()}
+      ${navBar}
       <section class="card empty-card">
-        <div class="ins-cn">该任务尚未产出归档结果（当前：${esc(bmeta.label)}）</div>
+        <div class="ins-cn">${esc(sel.name)} 尚未产出归档结果（当前：${esc(bmeta.label)}）</div>
         <p class="muted">任务运行完成并通过终审后，将在此展示文字结论、核心图表及 <code>present-html</code> 生成的结果文件。</p>
         <div style="margin-top:8px;">
           <button type="button" class="btn btn-primary" data-tab="status">查看任务状态 →</button>
@@ -1480,14 +1535,14 @@ function renderResultViewTab() {
   const docPills = (sel.files || []).map((f) => renderFilePillBtn(f)).join("");
 
   return `
-    ${renderTargetHeaderBar()}
+    ${navBar}
     ${renderInlineFilePreviewCard()}
     ${renderHtmlReportSection(htmlFiles)}
     <section class="card">
       <div class="ins-head">
         <div class="ins-title-row">
           ${uiIcon("result", 16)}
-          <span class="ins-cn">文字结果与科学结论</span>
+          <span class="ins-cn">${esc(sel.name)} · 文字结果与科学结论</span>
         </div>
         <span class="muted-xs">${esc(rv.source_label || "")}</span>
       </div>
@@ -1660,15 +1715,11 @@ async function updateAgentModelConfig(agentKey, newModel, newTier, reset = false
 }
 
 function jumpFromServerNode() {
-  const srv = state.serverActivity || {};
-  if (srv.jump_scope === "overview") {
-    openOverviewTab("status");
-  } else if (srv.target_task_dir) {
-    switchTaskInstant(srv.target_task_dir, "status", false);
-  } else {
-    state.tab = "status";
-    render(false);
-  }
+  state.filePreview = null;
+  state.notice = "";
+  state.tab = "map";
+  state.mapFilter = "running";
+  render(false);
 }
 
 async function triggerBriefRefresh() {
@@ -1834,6 +1885,39 @@ function bindEvents() {
       const f = btn.getAttribute("data-map-filter") || "all";
       state.mapFilter = f === "all" || state.mapFilter === f ? "all" : f;
       render(true);
+    };
+  });
+
+  document.querySelectorAll("[data-res-scope]").forEach((btn) => {
+    btn.onclick = () => {
+      state.filePreview = null;
+      state.viewScope = "overview";
+      render(true);
+    };
+  });
+
+  document.querySelectorAll("[data-res-filter]").forEach((btn) => {
+    btn.onclick = () => {
+      const f = btn.getAttribute("data-res-filter") || "all";
+      const nextFilter = state.viewScope === "task" && (f === "all" || state.resultFilter === f) ? "all" : f;
+      state.filePreview = null;
+      state.viewScope = "task";
+      state.resultFilter = nextFilter;
+      const pool = nextFilter === "all" ? state.tasks : state.tasks.filter((t) => t.bucket === nextFilter);
+      if (pool.length > 0 && (!state.selected || !pool.some((t) => t.task_dir === state.selected.task_dir))) {
+        switchTaskInstant(pool[0].task_dir, "result", true);
+        return;
+      }
+      render(true);
+    };
+  });
+
+  document.querySelectorAll("[data-res-task]").forEach((btn) => {
+    btn.onclick = () => {
+      const td = btn.getAttribute("data-res-task");
+      if (!td) return;
+      if (state.viewScope === "task" && state.selected?.task_dir === td) return;
+      switchTaskInstant(td, "result", true);
     };
   });
 

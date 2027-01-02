@@ -391,6 +391,92 @@ class TestPanelSessionAndAgentOutputs(unittest.TestCase):
             self.assertIn("实时运行总结", by_id[3]["result"]["structuredContent"]["selected"]["brief_text"])
             self.assertFalse(by_id[4]["result"].get("isError", False), msg=str(by_id[4]))
 
+    def test_server_jump_to_map_running_result_category_nav_and_summarized_io(self) -> None:
+        client_js = (_SCRIPTS_DIR.parent / "ui" / "bio_panel_client.js").read_text(encoding="utf-8")
+        bundled_html = (_SCRIPTS_DIR.parent / "ui" / "bio_panel.html").read_text(encoding="utf-8")
+
+        # 1. Server card click jumps into Global Map filtered to "running" (NOT status tab)
+        jump_fn = client_js.split("function jumpFromServerNode()")[1].split("}")[0]
+        self.assertIn('state.tab = "map"', jump_fn)
+        self.assertIn('state.mapFilter = "running"', jump_fn)
+        self.assertNotIn('"status"', jump_fn)
+
+        # 2. Result viewer has in-place status classification & task picker (no forced return to Global Map)
+        self.assertIn('data-res-scope="overview"', client_js)
+        self.assertIn('data-res-filter="running"', client_js)
+        self.assertIn('data-res-filter="completed"', client_js)
+        self.assertIn("data-res-task=", client_js)
+        self.assertIn("项目总览", bundled_html)
+
+        # 3. Semantic Input/Output summarizer handles variable chains, blastn -subject + > redirect, and multi-call helpers
+        from daemon_lib.panel_code_digest import analyze_custom_scripts_semantic, extract_core_tool_commands
+        from daemon_lib.state import calc_scripts_sha256
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "scripts"
+            sdir.mkdir(parents=True)
+            core.write_text_utf8_lf(
+                sdir / "run.sh",
+                '#!/usr/bin/env bash\n'
+                'HIFIASM_BIN="/opt/core/bin/hifiasm"\n'
+                'BLASTN_BIN="/opt/core/bin/blastn"\n'
+                'PYTHON_BIN="/opt/core/bin/python3"\n'
+                'PB_EGFP="${PB_EGFP:-/db/PB-eGFP.fa}"\n'
+                'MIN_UL_LEN=10000; KMER_SIZE=31; TELO_WINDOW=10000\n'
+                'DEFAULT_HIFI="/clean/hPG-haESCs.filt.noMEF.fastq.gz"\n'
+                'DEFAULT_UL="/clean/hPG-haESCs.ul.noMEF.fastq.gz"\n'
+                'HIFI_NOMEF_FQ="$DEFAULT_HIFI"\n'
+                'UL_NOMEF_FQ="$DEFAULT_UL"\n'
+                'UL_GE10K_FQ="$OUT/${SP}.ul_ge10k.fastq.gz"\n'
+                'ASM_PREFIX="$OUT/${SP}.hifiasm"\n'
+                'ASM_FA="$OUT/${SP}.bp.p_ctg.fa"\n'
+                'BLAST_EGFP_RAW="$OUT/${SP}_blast_PB-eGFP.tsv"\n'
+                'BLAST_EGFP_TMP="${BLAST_EGFP_RAW}.tmp"\n'
+                'OUTFMT="6 qseqid sseqid qstart qend sstart send length pident evalue bitscore"\n'
+                'HELPERS="$SCRIPT_DIR/qc_helpers.py"\n'
+                '"$HIFIASM_BIN" -l0 --hom-cov 38 --telo-m CCCTAA -t "$THREADS" --ul "$UL_GE10K_FQ" -o "$ASM_PREFIX" "$HIFI_NOMEF_FQ"\n'
+                '"$BLASTN_BIN" -query "$PB_EGFP" -subject "$ASM_FA" -outfmt "$OUTFMT" > "$BLAST_EGFP_TMP"\n'
+                '"$PYTHON_BIN" "$HELPERS" fastq_stats "$SP" pre_filter "$MIN_UL_LEN" "$UL_NOMEF_FQ" igzip "$OUT/${SP}_pre_stats.tsv.tmp"\n'
+                '"$PYTHON_BIN" "$HELPERS" asm_qc "$SP" "$TELO_WINDOW" 5 "$OUT/${SP}_basic_qc.tsv" "new_hifiasm=$ASM_FA"\n'
+                '"$PYTHON_BIN" "$HELPERS" merge_all "$OUT"\n',
+            )
+            core.write_text_utf8_lf(
+                sdir / "qc_helpers.py",
+                '"""Flat, stdlib-only QC, QV, transgene, and flock-locked merge helpers for 01a_hifiasm."""\n'
+                'import fcntl, os\n'
+                'def atomic_write_text(p, c): pass\n'
+                'def main():\n'
+                '    row = {"species": "hPG", "min_len_bp": 10000, "reads": 10}\n'
+                '    atomic_write_text("asm_benchmark_all.tsv", "")\n'
+                '    atomic_write_text("transgene_hits_all.tsv", "")\n'
+                '    atomic_write_text("stage1a_hifiasm_report.md", "")\n'
+                '    atomic_write_text("verification_pass.tsv", "")\n',
+            )
+            _, psha = calc_scripts_sha256(sdir)
+            cmds, ctx = extract_core_tool_commands(sdir)
+            cscripts = analyze_custom_scripts_semantic(sdir, psha, ctx)
+
+            by_tool = {c["tool"]: c for c in cmds}
+            self.assertIn("hifiasm", by_tool)
+            self.assertIn("去饲养层高精度 HiFi 读段", by_tool["hifiasm"]["inputs"])
+            self.assertNotIn("$HIFI_NOMEF_FQ", by_tool["hifiasm"]["inputs"])
+
+            self.assertIn("blastn", by_tool)
+            self.assertIn("外源转基因/载体质粒序列", by_tool["blastn"]["inputs"])
+            self.assertIn("待检目标组装序列 (<样本>.bp.p_ctg.fa)", by_tool["blastn"]["inputs"])
+            self.assertIn("BLAST 同源比对命中明细表", by_tool["blastn"]["outputs"])
+            self.assertNotIn("写入任务结果目录对应产出文件", by_tool["blastn"]["outputs"])
+            self.assertFalse(any("-subject" in p for p in by_tool["blastn"]["key_params"]))
+
+            qc = cscripts[0]
+            self.assertNotIn("Flat, stdlib-only", qc["purpose"])
+            self.assertNotIn("读取主流程传入的上游序列或中间结果表", qc["inputs"])
+            self.assertIn("ONT UL", qc["inputs"])
+            self.assertIn("hifiasm 主组装序列", qc["inputs"])
+            self.assertIn("组装连续性", qc["outputs"])
+            self.assertIn("自动达标核验表 (verification_pass.tsv)", qc["outputs"])
+            self.assertNotIn("min_len_bp", qc["outputs"])
+
 
 if __name__ == "__main__":
     unittest.main()
